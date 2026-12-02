@@ -28,6 +28,8 @@ sources:
       description: 'Source type: DECIMAL(6,1)'
     - name: amount
       description: 'Source type: DECIMAL(6,1)'
+    - name: order_number
+      description: 'Source type: VARCHAR. Order the line belongs to (added for the hosted dashboard)'
   - name: sales_targets
     description: Auto-registered from data_lake/sales_targets.csv
     meta:

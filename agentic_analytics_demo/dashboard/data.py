@@ -86,6 +86,7 @@ def load_sales_lines() -> pd.DataFrame:
         """
         SELECT
             f.order_id,
+            f.order_number,
             f.sale_date,
             CAST(date_trunc('month', f.sale_date) AS DATE) AS month_start,
             d.fiscal_year,
@@ -180,14 +181,14 @@ def monthly_revenue(lines: pd.DataFrame, fiscal_years: pd.DataFrame, fiscal_year
     by_month = lines.groupby("month_start")["amount"].sum()
     out = pd.DataFrame({"month_start": months})
     out["revenue"] = out["month_start"].map(by_month).fillna(0.0)
-    out["orders"] = out["month_start"].map(lines.groupby("month_start")["order_id"].nunique()).fillna(0).astype(int)
+    out["orders"] = out["month_start"].map(lines.groupby("month_start")["order_number"].nunique()).fillna(0).astype(int)
     return out
 
 
 def revenue_by(lines: pd.DataFrame, column: str) -> pd.DataFrame:
     return (
         lines.groupby(column, as_index=False)
-        .agg(revenue=("amount", "sum"), orders=("order_id", "nunique"), seats=("quantity", "sum"))
+        .agg(revenue=("amount", "sum"), orders=("order_number", "nunique"), seats=("quantity", "sum"))
         .sort_values("revenue", ascending=False)
         .reset_index(drop=True)
     )
@@ -198,7 +199,7 @@ def kpis(lines: pd.DataFrame, rep_targets: pd.DataFrame) -> dict:
     actual_for_target = float(rep_targets["actual"].sum())
     return {
         "revenue": float(lines["amount"].sum()),
-        "orders": int(lines["order_id"].nunique()),
+        "orders": int(lines["order_number"].nunique()),  # one order can have several lines
         "seats": int(lines["quantity"].sum()),
         "target": target,
         "pct_of_target": round(actual_for_target / target * 100, 1) if target else None,

@@ -79,3 +79,7 @@ models:
     description: Column (DECIMAL(6,1))
     data_tests:
     - not_null
+  - name: order_number
+    description: Order the line belongs to (several lines can share one)
+    data_tests:
+    - not_null

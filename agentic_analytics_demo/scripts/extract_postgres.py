@@ -36,7 +36,7 @@ DEFAULT_ATTACH = "ATTACH '' AS src (TYPE postgres, READ_ONLY)"
 
 SALES_COLUMNS = [
     "Order ID", "sale_date", "rep_id", "rep_name", "region",
-    "course_name", "channel_type", "quantity", "unit_price", "amount",
+    "course_name", "channel_type", "quantity", "unit_price", "amount", "order_number",
 ]
 TARGET_COLUMNS = ["rep_id", "rep_name", "fiscal_year", "annual_target"]
 

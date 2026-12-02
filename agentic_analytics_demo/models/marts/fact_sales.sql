@@ -3,6 +3,7 @@
 -- Grain: one row per order line
 select
     order_id,
+    order_number,
     sale_date,
     cast(strftime(sale_date, '%Y%m%d') as integer) as date_key,
     rep_id,

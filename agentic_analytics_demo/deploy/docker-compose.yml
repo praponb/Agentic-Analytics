@@ -53,7 +53,7 @@ services:
     ports:
       - "127.0.0.1:55432:5432"    # psql/DBeaver through an SSH tunnel only; not reachable from the LAN
     healthcheck:
-      # Healthy only once init has finished: the reader login is created last (03_reader.sh). If init
+      # Healthy only once init has finished: the reader login is created last (04_reader.sh). If init
       # fails half-way, Postgres still starts on restart, so pg_isready alone would hide that.
       test: ["CMD-SHELL", "psql -h 127.0.0.1 -U postgres -d sales_demo -tAc \"SELECT 1 FROM pg_roles WHERE rolname = 'dashboard_reader'\" | grep -q 1"]
       interval: 30s
@@ -63,6 +63,37 @@ services:
       start_interval: 2s
     security_opt:
       - no-new-privileges:true
+    restart: unless-stopped
+
+  demo-feeder:
+    # Demo only: adds 2-5 new orders at :55 every hour (sales.add_demo_orders), so each refresh on
+    # the hour shows fresh data. Remove together with demo-postgres.
+    image: postgres:17.12-alpine
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        export PGPASSWORD="$$POSTGRES_PASSWORD"
+        echo "$$(date -Iseconds) demo feeder started: 2-5 orders at :55 every hour"
+        while true; do
+          wait=$$(( (3300 - $$(date +%s) % 3600 + 3600) % 3600 )); [ "$$wait" -eq 0 ] && wait=3600
+          sleep "$$wait"
+          echo "$$(date -Iseconds) $$(psql -v ON_ERROR_STOP=1 -tAc 'SELECT sales.add_demo_orders()' 2>&1)"
+        done
+    env_file:
+      - path: demo-postgres.env   # uses POSTGRES_PASSWORD; never printed
+    environment:
+      PGHOST: demo-postgres
+      PGUSER: postgres
+      PGDATABASE: sales_demo
+      TZ: Asia/Bangkok
+    user: "70:70"                 # the image's unprivileged postgres user
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      demo-postgres:
+        condition: service_healthy
     restart: unless-stopped
 
   dashboard:

@@ -22,7 +22,8 @@ renamed as (
         channel_type,
         quantity,
         unit_price,
-        amount
+        amount,
+        order_number
     from source
 
 )

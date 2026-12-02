@@ -3222,6 +3222,13 @@ A small web page for one trusted viewer, built on the marts from step 6 of Secti
 
 ### 11.2 Files
 
+**Order number (differs from the reference project):** real orders can have several lines, so the dashboard counts **orders** as distinct `order_number` values and treats `order_id` as the order-line ID. Section 11 adds this column all the way through:
+- `generate_mock_lake.py` writes `order_number` (equal to `Order ID`, since the mock data has one line per order).
+- `models/staging/sources.yml`, `stg_data_lake__raw_sales_2026.sql` and `schema.yml` pass it through, with a `not_null` test.
+- `models/marts/fact_sales.sql` and `marts_models.yml` carry it into the mart, also with a `not_null` test.
+
+Nothing is removed or renamed, so Sections 4–9 work unchanged.
+
 Add the optional dependency group to `pyproject.toml` and refresh the lock file (`uv lock`):
 
 ```toml
@@ -3341,6 +3348,7 @@ def load_sales_lines() -> pd.DataFrame:
         """
         SELECT
             f.order_id,
+            f.order_number,
             f.sale_date,
             CAST(date_trunc('month', f.sale_date) AS DATE) AS month_start,
             d.fiscal_year,
@@ -3435,14 +3443,14 @@ def monthly_revenue(lines: pd.DataFrame, fiscal_years: pd.DataFrame, fiscal_year
     by_month = lines.groupby("month_start")["amount"].sum()
     out = pd.DataFrame({"month_start": months})
     out["revenue"] = out["month_start"].map(by_month).fillna(0.0)
-    out["orders"] = out["month_start"].map(lines.groupby("month_start")["order_id"].nunique()).fillna(0).astype(int)
+    out["orders"] = out["month_start"].map(lines.groupby("month_start")["order_number"].nunique()).fillna(0).astype(int)
     return out
 
 
 def revenue_by(lines: pd.DataFrame, column: str) -> pd.DataFrame:
     return (
         lines.groupby(column, as_index=False)
-        .agg(revenue=("amount", "sum"), orders=("order_id", "nunique"), seats=("quantity", "sum"))
+        .agg(revenue=("amount", "sum"), orders=("order_number", "nunique"), seats=("quantity", "sum"))
         .sort_values("revenue", ascending=False)
         .reset_index(drop=True)
     )
@@ -3453,7 +3461,7 @@ def kpis(lines: pd.DataFrame, rep_targets: pd.DataFrame) -> dict:
     actual_for_target = float(rep_targets["actual"].sum())
     return {
         "revenue": float(lines["amount"].sum()),
-        "orders": int(lines["order_id"].nunique()),
+        "orders": int(lines["order_number"].nunique()),  # one order can have several lines
         "seats": int(lines["quantity"].sum()),
         "target": target,
         "pct_of_target": round(actual_for_target / target * 100, 1) if target else None,
@@ -3650,14 +3658,14 @@ for col, column, title in ((c1, "course_name", "Course"), (c2, "region", "Region
 
 # ---- Table view ------------------------------------------------------------------------------
 st.subheader(f"Order lines ({len(selected):,})")
-detail = selected[["sale_date", "order_id", "rep_name", "course_name", "region", "channel_type", "quantity", "unit_price", "amount"]]
+detail = selected[["sale_date", "order_number", "rep_name", "course_name", "region", "channel_type", "quantity", "unit_price", "amount"]]
 st.dataframe(
     detail,
     hide_index=True,
     width="stretch",
     column_config={
         "sale_date": st.column_config.DateColumn("Date", format="YYYY-MM-DD"),
-        "order_id": "Order",
+        "order_number": "Order",
         "rep_name": "Rep",
         "course_name": "Course",
         "region": "Region",
@@ -3711,12 +3719,14 @@ import data  # noqa: E402
 
 # FY2026 = Oct 2025 - Sep 2026 (fiscal year named by the year it ends in)
 SALES = [
-    # order_id, sale_date, rep_id, course, region, channel, qty, unit_price
-    ("O1", "2025-10-05", "R1", "Course A", "Bangkok", "Public", 2, 1000.0),
-    ("O2", "2025-12-10", "R1", "Course B", "North", "In-house", 1, 5000.0),
-    ("O3", "2026-03-15", "R2", "Course A", "Bangkok", "Hybrid", 3, 1000.0),
-    ("O4", "2026-10-01", "R2", "Course B", "North", "Public", 1, 7000.0),  # FY2027
-    ("O5", "2025-09-30", "R1", "Course A", "Bangkok", "Public", 1, 900.0),  # FY2025
+    # order line id, sale_date, rep_id, course, region, channel, qty, unit_price. Order = the part
+    # before "-": O1 has two lines, so FY2026 has 4 lines in 3 orders.
+    ("O1-1", "2025-10-05", "R1", "Course A", "Bangkok", "Public", 2, 1000.0),
+    ("O1-2", "2025-10-05", "R1", "Course B", "Bangkok", "Public", 1, 500.0),
+    ("O2-1", "2025-12-10", "R1", "Course B", "North", "In-house", 1, 5000.0),
+    ("O3-1", "2026-03-15", "R2", "Course A", "Bangkok", "Hybrid", 3, 1000.0),
+    ("O4-1", "2026-10-01", "R2", "Course B", "North", "Public", 1, 7000.0),  # FY2027
+    ("O5-1", "2025-09-30", "R1", "Course A", "Bangkok", "Public", 1, 900.0),  # FY2025
 ]
 TARGETS = [("R1", 2026, 10000.0), ("R2", 2026, 6000.0), ("R1", 2027, 12000.0), ("R2", 2027, 8000.0)]
 
@@ -3742,12 +3752,12 @@ def warehouse(tmp_path, monkeypatch):
     con.execute(
         """CREATE TABLE marts.fact_sales (order_id VARCHAR, sale_date DATE, date_key INTEGER, rep_id VARCHAR,
            course_id VARCHAR, region VARCHAR, channel_type VARCHAR, quantity INTEGER,
-           unit_price DECIMAL(6,1), amount DECIMAL(6,1))"""
+           unit_price DECIMAL(6,1), amount DECIMAL(6,1), order_number VARCHAR)"""
     )
     for order_id, day, rep, course, region, channel, qty, price in SALES:
         con.execute(
-            "INSERT INTO marts.fact_sales VALUES (?, CAST(? AS DATE), CAST(strftime(CAST(? AS DATE), '%Y%m%d') AS INTEGER), ?, md5(?), ?, ?, ?, ?, ?)",
-            [order_id, day, day, rep, course, region, channel, qty, price, qty * price],
+            "INSERT INTO marts.fact_sales VALUES (?, CAST(? AS DATE), CAST(strftime(CAST(? AS DATE), '%Y%m%d') AS INTEGER), ?, md5(?), ?, ?, ?, ?, ?, ?)",
+            [order_id, day, day, rep, course, region, channel, qty, price, qty * price, order_id.split("-")[0]],
         )
     con.execute("CREATE TABLE marts.fact_sales_target (target_id VARCHAR, rep_id VARCHAR, fiscal_year INTEGER, annual_target DOUBLE)")
     for rep, fy, target in TARGETS:
@@ -3761,19 +3771,20 @@ def test_rep_vs_target_and_kpis(warehouse):
     lines, targets = data.load_sales_lines(), data.load_targets()
     reps = data.rep_vs_target(lines, targets, 2026)
     assert reps[["rep_name", "actual", "target", "pct_of_target"]].values.tolist() == [
-        ["Alice", 7000.0, 10000.0, 70.0],
+        ["Alice", 7500.0, 10000.0, 75.0],
         ["Bob", 3000.0, 6000.0, 50.0],
     ]
     k = data.kpis(data.filter_lines(lines, 2026), reps)
-    assert k == {"revenue": 10000.0, "orders": 3, "seats": 6, "target": 16000.0, "pct_of_target": 62.5}
+    assert k == {"revenue": 10500.0, "orders": 3, "seats": 7, "target": 16000.0, "pct_of_target": 65.6}  # 4 lines, 3 orders
 
 
 def test_filters_and_breakdowns(warehouse):
     lines = data.load_sales_lines()
     bangkok = data.filter_lines(lines, 2026, regions=["Bangkok"])
-    assert sorted(bangkok["order_id"]) == ["O1", "O3"]
+    assert sorted(bangkok["order_id"]) == ["O1-1", "O1-2", "O3-1"]
+    assert data.revenue_by(bangkok, "region")["orders"].tolist() == [2]
     by_course = data.revenue_by(data.filter_lines(lines, 2026), "course_name")
-    assert sorted(by_course[["course_name", "revenue"]].values.tolist()) == [["Course A", 5000.0], ["Course B", 5000.0]]
+    assert sorted(by_course[["course_name", "revenue"]].values.tolist()) == [["Course A", 5000.0], ["Course B", 5500.0]]
 
 
 def test_monthly_revenue_has_all_twelve_fiscal_months(warehouse):
@@ -3782,7 +3793,8 @@ def test_monthly_revenue_has_all_twelve_fiscal_months(warehouse):
     assert len(monthly) == 12
     assert monthly["month_start"].iloc[0].strftime("%Y-%m") == "2025-10"  # fiscal year starts in October
     assert monthly["month_start"].iloc[-1].strftime("%Y-%m") == "2026-09"
-    assert monthly["revenue"].sum() == 10000.0 and (monthly["revenue"] == 0).sum() == 9
+    assert monthly["revenue"].sum() == 10500.0 and (monthly["revenue"] == 0).sum() == 9
+    assert monthly.loc[0, "orders"] == 1  # October: one order with two lines
 
 
 def test_default_fiscal_year_is_latest_finished_year(warehouse):
@@ -3803,7 +3815,7 @@ def test_app_renders_and_filters(warehouse):
     assert at.selectbox(key="fy").value in (2026, 2027)
     at.selectbox(key="fy").set_value(2026).run()
     metrics = {m.label: m.value for m in at.metric}
-    assert metrics["Revenue"] == "฿10,000" and metrics["Target"] == "฿16,000" and metrics["% of target"] == "62.5%"
+    assert metrics["Revenue"] == "฿10,500" and metrics["Orders"] == "3" and metrics["% of target"] == "65.6%"
     at.multiselect(key="regions").set_value(["North"]).run()
     metrics = {m.label: m.value for m in at.metric}
     assert metrics["Revenue"] == "฿5,000" and metrics["Target"] == "฿16,000"  # target ignores region
@@ -4289,7 +4301,7 @@ DEFAULT_ATTACH = "ATTACH '' AS src (TYPE postgres, READ_ONLY)"
 
 SALES_COLUMNS = [
     "Order ID", "sale_date", "rep_id", "rep_name", "region",
-    "course_name", "channel_type", "quantity", "unit_price", "amount",
+    "course_name", "channel_type", "quantity", "unit_price", "amount", "order_number",
 ]
 TARGET_COLUMNS = ["rep_id", "rep_name", "fiscal_year", "annual_target"]
 
@@ -4430,7 +4442,8 @@ SELECT
                                                                                AS channel_type,
     l.seats                                                                    AS quantity,
     CAST(round(l.unit_price * (1 - l.discount_pct / 100), 2) AS DECIMAL(12, 2)) AS unit_price,
-    CAST(l.seats * round(l.unit_price * (1 - l.discount_pct / 100), 2) AS DECIMAL(14, 2)) AS amount
+    CAST(l.seats * round(l.unit_price * (1 - l.discount_pct / 100), 2) AS DECIMAL(14, 2)) AS amount,
+    o.order_number                                                             AS order_number
 FROM src.sales.order_lines l
 JOIN src.sales.orders      o USING (order_id)
 JOIN src.sales.sales_reps  r ON r.rep_code = o.rep_code
@@ -4467,7 +4480,7 @@ MAPPING = """
 CREATE VIEW sales AS
 SELECT order_no AS "Order ID", CAST(ordered_at AS DATE) AS sale_date, rep AS rep_id, rep_full AS rep_name,
        area AS region, product AS course_name, channel AS channel_type, qty AS quantity,
-       price AS unit_price, qty * price AS amount
+       price AS unit_price, qty * price AS amount, order_no AS order_number
 FROM src.erp.order_lines;
 CREATE VIEW targets AS
 SELECT rep AS rep_id, rep_full AS rep_name, fy AS fiscal_year, goal AS annual_target FROM src.erp.rep_goals;
@@ -4501,7 +4514,7 @@ def test_extract_writes_the_mock_lake_contract(source, tmp_path):
         columns = [d[0] for d in con.description]
         targets = con.execute(f"SELECT * FROM read_csv_auto('{lake}/sales_targets.csv') ORDER BY 1").fetchall()
     assert columns == ep.SALES_COLUMNS
-    assert sales[0][0] == "A-1" and str(sales[0][1]) == "2026-10-05" and sales[0][-1] == 2000.0
+    assert sales[0][0] == "A-1" and str(sales[0][1]) == "2026-10-05" and sales[0][-2] == 2000.0 and sales[0][-1] == "A-1"
     assert [t[0] for t in targets] == ["R1", "R2"]
 
 
@@ -4581,7 +4594,8 @@ def test_real_mapping_on_demo_erp_shape(tmp_path, monkeypatch):
     with duckdb.connect() as con:
         row = con.execute(f"SELECT * FROM read_parquet('{lake}/raw_sales_2026.parquet')").fetchone()
         target = con.execute(f"SELECT * FROM read_csv_auto('{lake}/sales_targets.csv')").fetchone()
-    order_id, sale_date, rep_id, rep_name, region, course, channel, qty, unit_price, amount = row
+    order_id, sale_date, rep_id, rep_name, region, course, channel, qty, unit_price, amount, _ = row
+    assert row[-1] == "SO-2610-00001"  # order_number
     assert (order_id, rep_id, rep_name, region, course, channel, qty) == (
         "SO-2610-00001-1", "REP01", "Boonsom", "North", "Power BI Essentials", "Public", 3)
     assert str(sale_date) == "2026-10-01"  # 18:00 UTC on 30 Sep = 01:00 on 1 Oct in Bangkok (FY2027)
@@ -4597,7 +4611,7 @@ browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel 
 refresher (every hour: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse`
 ```
 
-The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step reads PostgreSQL (`REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py`). Until a real database is connected, that is **`demo-postgres`**: a mock training-company ERP with 10,000 order lines (1 January 2025 to 30 November 2026), loaded once when its volume is created. It is reachable only on the server's `127.0.0.1:55432`, for psql or DBeaver over an SSH tunnel.
+The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step reads PostgreSQL (`REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py`). Until a real database is connected, that is **`demo-postgres`**: a mock training-company ERP with 10,000 order lines (1 January 2025 to 30 November 2026), loaded once when its volume is created. The **`demo-feeder`** service calls `sales.add_demo_orders()` at :55 every hour (Bangkok time), adding 2–5 orders, so each refresh on the hour shows new data. The database is reachable only on the server's `127.0.0.1:55432`, for psql or DBeaver over an SSH tunnel.
 
 - **Secrets:** on first deploy, `deploy.sh` creates `deploy/demo-postgres.env` (superuser and reader passwords) and `deploy/source.env` (the refresher's read-only login), both mode 600. They are never copied, overwritten or committed, and never printed.
 - **Healthy:** the database counts as healthy only once its init finished (the reader login is created last). If init fails, delete the `demo-pgdata` volume and deploy again.
@@ -4605,7 +4619,7 @@ The data lives in the `warehouse` volume, so it survives redeploys. On first sta
   1. Put its read-only login into `deploy/source.env` on the server.
   2. Run `docker compose exec refresher python scripts/extract_postgres.py --inspect`.
   3. Adapt `scripts/postgres_mapping.sql`.
-  4. Remove the `demo-postgres` service and the refresher's `depends_on`, then deploy.
+  4. Remove the `demo-postgres` and `demo-feeder` services and the refresher's `depends_on`, then deploy.
 - **Date range:** `dim_date` covers 2025–2027. Widen it if the source has older or later sales.
 
 **`deploy/demo-postgres/01_schema.sql`**
@@ -4680,10 +4694,83 @@ CREATE INDEX ON sales.orders (ordered_at);
 CREATE INDEX ON sales.orders (rep_code);
 ```
 
-**`deploy/demo-postgres/02_data.sql`**
+**`deploy/demo-postgres/02_functions.sql`**
 
 ```sql
--- Mock data: exactly 10,000 order lines from 2025-01-01 to 2026-12-01 (Bangkok time).
+-- Order generator shared by the initial load (03_data.sql) and the hourly demo feeder
+-- (service `demo-feeder`, which calls sales.add_demo_orders() at :55 every hour).
+-- CREATE OR REPLACE, so it can also be re-applied to an existing database:
+--   docker compose exec -T demo-postgres psql -U postgres -d sales_demo < demo-postgres/02_functions.sql
+
+-- Adds one random order at p_at with up to p_max_lines lines; returns the number of lines added.
+CREATE OR REPLACE FUNCTION sales.add_random_order(p_at timestamptz, p_max_lines int, p_status text)
+RETURNS int LANGUAGE plpgsql AS $$
+DECLARE
+    d       date := (p_at AT TIME ZONE 'Asia/Bangkok')::date;
+    n       int;
+    cust_id int;
+    cust    record;
+    rep     text;
+    chan    text;
+    n_lines int;
+    course  record;
+    seats   int;
+    price   numeric;
+    disc    numeric;
+    used    text[] := '{}';
+BEGIN
+    SELECT coalesce(max(order_id), 0) + 1 INTO n FROM sales.orders;
+    cust_id := 1 + floor(random() * (SELECT count(*) FROM sales.customers))::int;  -- drawn once
+    SELECT * INTO STRICT cust FROM sales.customers WHERE customer_id = cust_id;
+    -- 70% of deals go to the rep based in the customer's region (if there is one).
+    SELECT rep_code INTO rep FROM sales.sales_reps WHERE home_region_id = cust.region_id AND is_active;
+    IF rep IS NULL OR random() < 0.3 THEN
+        rep := (ARRAY['REP01', 'REP01', 'REP02', 'REP02', 'REP03', 'REP04'])[1 + floor(random() * 6)::int];
+    END IF;
+    chan := (ARRAY['PUBLIC', 'PUBLIC', 'HYBRID', 'INHOUSE'])[1 + floor(random() * 4)::int];
+
+    INSERT INTO sales.orders VALUES (
+        n, 'SO-' || to_char(d, 'YYMM') || '-' || lpad(n::text, greatest(5, length(n::text)), '0'),
+        cust.customer_id, rep, chan, p_status, p_at
+    );
+
+    n_lines := least(p_max_lines, CASE WHEN chan = 'INHOUSE' THEN 1 + floor(random() * 2)::int ELSE 1 + floor(random() * 3)::int END);
+    FOR i IN 1..n_lines LOOP
+        SELECT * INTO course FROM sales.courses WHERE NOT (course_code = ANY (used)) ORDER BY random() LIMIT 1;
+        used := used || course.course_code;
+        IF chan = 'INHOUSE' THEN
+            seats := 1;  -- one private session for a group
+            price := round(course.inhouse_price * (0.85 + random() * 0.3)::numeric, -3);
+        ELSE
+            seats := CASE WHEN chan = 'HYBRID' THEN 2 + floor(random() * 9)::int ELSE 1 + floor(power(random(), 1.6) * 12)::int END;
+            price := course.list_price_per_seat;
+        END IF;
+        IF d >= date '2026-01-01' THEN price := round(price * 1.05, -1); END IF;  -- 2026 price list
+        disc := (ARRAY[0, 0, 0, 0, 0, 0, 0, 5, 5, 10])[1 + floor(random() * 10)::int];
+        INSERT INTO sales.order_lines VALUES (n, i, course.course_code, seats, price, disc);
+    END LOOP;
+    RETURN n_lines;
+END $$;
+
+-- Demo feeder: 2-5 new orders (3% cancelled) timed within the last 50 minutes. Returns a log line.
+CREATE OR REPLACE FUNCTION sales.add_demo_orders(p_orders int DEFAULT NULL)
+RETURNS text LANGUAGE plpgsql AS $$
+DECLARE
+    k     int := coalesce(p_orders, 2 + floor(random() * 4)::int);
+    added int := 0;
+BEGIN
+    FOR j IN 1..k LOOP
+        added := added + sales.add_random_order(now() - random() * interval '50 minutes', 3,
+                                                CASE WHEN random() < 0.03 THEN 'cancelled' ELSE 'confirmed' END);
+    END LOOP;
+    RETURN format('added %s orders (%s lines); total %s lines', k, added, (SELECT count(*) FROM sales.order_lines));
+END $$;
+```
+
+**`deploy/demo-postgres/03_data.sql`**
+
+```sql
+-- Mock data (uses sales.add_random_order from 02_functions.sql): exactly 10,000 order lines from 2025-01-01 to 2026-12-01 (Bangkok time).
 -- Deterministic (setseed), so every fresh volume gets the same data.
 -- Reps, regions, courses and channels match the dashboard's dbt accepted_values.
 
@@ -4724,60 +4811,18 @@ DECLARE
     last_day     constant date := date '2026-12-01';
     span         int := last_day - first_day;
     lines        int := 0;
-    n            int := 0;
     d            date;
-    cust_id      int;
-    cust         record;
-    rep          text;
-    chan         text;
-    n_lines      int;
-    course       record;
-    seats        int;
-    price        numeric;
-    disc         numeric;
-    used         text[];
 BEGIN
     WHILE lines < target_lines LOOP
         -- Business grows over time (later days more likely); Songkran week and New Year are quiet; no weekends.
         d := first_day + floor(span * power(random(), 0.8))::int;
         CONTINUE WHEN extract(isodow FROM d) >= 6;
         CONTINUE WHEN (to_char(d, 'MM-DD') BETWEEN '04-10' AND '04-17' OR to_char(d, 'MM-DD') >= '12-24') AND random() < 0.7;
-
-        n := n + 1;
-        cust_id := 1 + floor(random() * 300)::int;  -- drawn once (random() in a WHERE runs per row)
-        SELECT * INTO STRICT cust FROM sales.customers WHERE customer_id = cust_id;
-        -- 70% of deals go to the rep based in the customer's region (if there is one).
-        SELECT rep_code INTO rep FROM sales.sales_reps WHERE home_region_id = cust.region_id;
-        IF rep IS NULL OR random() < 0.3 THEN
-            rep := (ARRAY['REP01', 'REP01', 'REP02', 'REP02', 'REP03', 'REP04'])[1 + floor(random() * 6)::int];
-        END IF;
-        chan := (ARRAY['PUBLIC', 'PUBLIC', 'HYBRID', 'INHOUSE'])[1 + floor(random() * 4)::int];
-
-        INSERT INTO sales.orders VALUES (
-            n,
-            'SO-' || to_char(d, 'YYMM') || '-' || lpad(n::text, 5, '0'),
-            cust.customer_id, rep, chan,
-            CASE WHEN random() < 0.03 THEN 'cancelled' WHEN d < last_day - 30 THEN 'invoiced' ELSE 'confirmed' END,
-            (d + time '09:00' + random() * interval '8 hours') AT TIME ZONE 'Asia/Bangkok'
+        lines := lines + sales.add_random_order(
+            (d + time '09:00' + random() * interval '8 hours') AT TIME ZONE 'Asia/Bangkok',
+            target_lines - lines,
+            CASE WHEN random() < 0.03 THEN 'cancelled' WHEN d < last_day - 30 THEN 'invoiced' ELSE 'confirmed' END
         );
-
-        n_lines := least(target_lines - lines, CASE WHEN chan = 'INHOUSE' THEN 1 + floor(random() * 2)::int ELSE 1 + floor(random() * 3)::int END);
-        used := '{}';
-        FOR i IN 1..n_lines LOOP
-            SELECT * INTO course FROM sales.courses WHERE NOT (course_code = ANY (used)) ORDER BY random() LIMIT 1;
-            used := used || course.course_code;
-            IF chan = 'INHOUSE' THEN
-                seats := 1;  -- one private session for a group
-                price := round(course.inhouse_price * (0.85 + random() * 0.3)::numeric, -3);
-            ELSE
-                seats := CASE WHEN chan = 'HYBRID' THEN 2 + floor(random() * 9)::int ELSE 1 + floor(power(random(), 1.6) * 12)::int END;
-                price := course.list_price_per_seat;
-            END IF;
-            IF d >= date '2026-01-01' THEN price := round(price * 1.05, -1); END IF;  -- 2026 price list
-            disc := (ARRAY[0, 0, 0, 0, 0, 0, 0, 5, 5, 10])[1 + floor(random() * 10)::int];
-            INSERT INTO sales.order_lines VALUES (n, i, course.course_code, seats, price, disc);
-        END LOOP;
-        lines := lines + n_lines;
     END LOOP;
 END $$;
 
@@ -4801,7 +4846,7 @@ SELECT rep_code, 2027, round(net * 1.1, -4) FROM actual WHERE fiscal_year = 2026
 ANALYZE;
 ```
 
-**`deploy/demo-postgres/03_reader.sh`**
+**`deploy/demo-postgres/04_reader.sh`**
 
 ```bash
 #!/bin/sh
@@ -4814,6 +4859,7 @@ ALTER ROLE dashboard_reader SET default_transaction_read_only = on;
 GRANT CONNECT ON DATABASE sales_demo TO dashboard_reader;
 GRANT USAGE ON SCHEMA sales TO dashboard_reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA sales TO dashboard_reader;
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA sales FROM PUBLIC;  -- only the feeder (superuser) adds orders
 SQL
 ```
 
@@ -4826,7 +4872,7 @@ The hostname, server and tunnel ID below are this deployment's values (`agentic-
    cloudflared tunnel --config deploy/cloudflared/config.yml route dns <id> <hostname>
    ```
    Put the ID into `deploy/cloudflared/config.yml`. Keep the credentials file out of git. Always pass `--config` and the ID: if `~/.cloudflared/config.yml` names another tunnel, `route dns <name> <host>` routes to *that* tunnel.
-3. **Deploy:** `deploy/deploy.sh` copies the project to the server (no venv, data or secrets), sends the credentials file with mode 600, builds the images and starts the four containers (`demo-postgres`, `refresher`, `dashboard`, `tunnel`). Re-run it to update. To refresh outside the schedule: `docker compose exec refresher python scripts/refresh_warehouse.py --once`.
+3. **Deploy:** `deploy/deploy.sh` copies the project to the server (no venv, data or secrets), sends the credentials file with mode 600, builds the images and starts the five containers (`demo-postgres`, `demo-feeder`, `refresher`, `dashboard`, `tunnel`). Re-run it to update. To refresh outside the schedule: `docker compose exec refresher python scripts/refresh_warehouse.py --once`.
 
 **`Dockerfile.dashboard`**
 
@@ -5008,7 +5054,7 @@ services:
     ports:
       - "127.0.0.1:55432:5432"    # psql/DBeaver through an SSH tunnel only; not reachable from the LAN
     healthcheck:
-      # Healthy only once init has finished: the reader login is created last (03_reader.sh). If init
+      # Healthy only once init has finished: the reader login is created last (04_reader.sh). If init
       # fails half-way, Postgres still starts on restart, so pg_isready alone would hide that.
       test: ["CMD-SHELL", "psql -h 127.0.0.1 -U postgres -d sales_demo -tAc \"SELECT 1 FROM pg_roles WHERE rolname = 'dashboard_reader'\" | grep -q 1"]
       interval: 30s
@@ -5018,6 +5064,37 @@ services:
       start_interval: 2s
     security_opt:
       - no-new-privileges:true
+    restart: unless-stopped
+
+  demo-feeder:
+    # Demo only: adds 2-5 new orders at :55 every hour (sales.add_demo_orders), so each refresh on
+    # the hour shows fresh data. Remove together with demo-postgres.
+    image: postgres:17.12-alpine
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        export PGPASSWORD="$$POSTGRES_PASSWORD"
+        echo "$$(date -Iseconds) demo feeder started: 2-5 orders at :55 every hour"
+        while true; do
+          wait=$$(( (3300 - $$(date +%s) % 3600 + 3600) % 3600 )); [ "$$wait" -eq 0 ] && wait=3600
+          sleep "$$wait"
+          echo "$$(date -Iseconds) $$(psql -v ON_ERROR_STOP=1 -tAc 'SELECT sales.add_demo_orders()' 2>&1)"
+        done
+    env_file:
+      - path: demo-postgres.env   # uses POSTGRES_PASSWORD; never printed
+    environment:
+      PGHOST: demo-postgres
+      PGUSER: postgres
+      PGDATABASE: sales_demo
+      TZ: Asia/Bangkok
+    user: "70:70"                 # the image's unprivileged postgres user
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      demo-postgres:
+        condition: service_healthy
     restart: unless-stopped
 
   dashboard:

@@ -185,14 +185,14 @@ for col, column, title in ((c1, "course_name", "Course"), (c2, "region", "Region
 
 # ---- Table view ------------------------------------------------------------------------------
 st.subheader(f"Order lines ({len(selected):,})")
-detail = selected[["sale_date", "order_id", "rep_name", "course_name", "region", "channel_type", "quantity", "unit_price", "amount"]]
+detail = selected[["sale_date", "order_number", "rep_name", "course_name", "region", "channel_type", "quantity", "unit_price", "amount"]]
 st.dataframe(
     detail,
     hide_index=True,
     width="stretch",
     column_config={
         "sale_date": st.column_config.DateColumn("Date", format="YYYY-MM-DD"),
-        "order_id": "Order",
+        "order_number": "Order",
         "rep_name": "Rep",
         "course_name": "Course",
         "region": "Region",

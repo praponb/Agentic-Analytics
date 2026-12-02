@@ -25,12 +25,14 @@ import data  # noqa: E402
 
 # FY2026 = Oct 2025 - Sep 2026 (fiscal year named by the year it ends in)
 SALES = [
-    # order_id, sale_date, rep_id, course, region, channel, qty, unit_price
-    ("O1", "2025-10-05", "R1", "Course A", "Bangkok", "Public", 2, 1000.0),
-    ("O2", "2025-12-10", "R1", "Course B", "North", "In-house", 1, 5000.0),
-    ("O3", "2026-03-15", "R2", "Course A", "Bangkok", "Hybrid", 3, 1000.0),
-    ("O4", "2026-10-01", "R2", "Course B", "North", "Public", 1, 7000.0),  # FY2027
-    ("O5", "2025-09-30", "R1", "Course A", "Bangkok", "Public", 1, 900.0),  # FY2025
+    # order line id, sale_date, rep_id, course, region, channel, qty, unit_price. Order = the part
+    # before "-": O1 has two lines, so FY2026 has 4 lines in 3 orders.
+    ("O1-1", "2025-10-05", "R1", "Course A", "Bangkok", "Public", 2, 1000.0),
+    ("O1-2", "2025-10-05", "R1", "Course B", "Bangkok", "Public", 1, 500.0),
+    ("O2-1", "2025-12-10", "R1", "Course B", "North", "In-house", 1, 5000.0),
+    ("O3-1", "2026-03-15", "R2", "Course A", "Bangkok", "Hybrid", 3, 1000.0),
+    ("O4-1", "2026-10-01", "R2", "Course B", "North", "Public", 1, 7000.0),  # FY2027
+    ("O5-1", "2025-09-30", "R1", "Course A", "Bangkok", "Public", 1, 900.0),  # FY2025
 ]
 TARGETS = [("R1", 2026, 10000.0), ("R2", 2026, 6000.0), ("R1", 2027, 12000.0), ("R2", 2027, 8000.0)]
 
@@ -56,12 +58,12 @@ def warehouse(tmp_path, monkeypatch):
     con.execute(
         """CREATE TABLE marts.fact_sales (order_id VARCHAR, sale_date DATE, date_key INTEGER, rep_id VARCHAR,
            course_id VARCHAR, region VARCHAR, channel_type VARCHAR, quantity INTEGER,
-           unit_price DECIMAL(6,1), amount DECIMAL(6,1))"""
+           unit_price DECIMAL(6,1), amount DECIMAL(6,1), order_number VARCHAR)"""
     )
     for order_id, day, rep, course, region, channel, qty, price in SALES:
         con.execute(
-            "INSERT INTO marts.fact_sales VALUES (?, CAST(? AS DATE), CAST(strftime(CAST(? AS DATE), '%Y%m%d') AS INTEGER), ?, md5(?), ?, ?, ?, ?, ?)",
-            [order_id, day, day, rep, course, region, channel, qty, price, qty * price],
+            "INSERT INTO marts.fact_sales VALUES (?, CAST(? AS DATE), CAST(strftime(CAST(? AS DATE), '%Y%m%d') AS INTEGER), ?, md5(?), ?, ?, ?, ?, ?, ?)",
+            [order_id, day, day, rep, course, region, channel, qty, price, qty * price, order_id.split("-")[0]],
         )
     con.execute("CREATE TABLE marts.fact_sales_target (target_id VARCHAR, rep_id VARCHAR, fiscal_year INTEGER, annual_target DOUBLE)")
     for rep, fy, target in TARGETS:
@@ -75,19 +77,20 @@ def test_rep_vs_target_and_kpis(warehouse):
     lines, targets = data.load_sales_lines(), data.load_targets()
     reps = data.rep_vs_target(lines, targets, 2026)
     assert reps[["rep_name", "actual", "target", "pct_of_target"]].values.tolist() == [
-        ["Alice", 7000.0, 10000.0, 70.0],
+        ["Alice", 7500.0, 10000.0, 75.0],
         ["Bob", 3000.0, 6000.0, 50.0],
     ]
     k = data.kpis(data.filter_lines(lines, 2026), reps)
-    assert k == {"revenue": 10000.0, "orders": 3, "seats": 6, "target": 16000.0, "pct_of_target": 62.5}
+    assert k == {"revenue": 10500.0, "orders": 3, "seats": 7, "target": 16000.0, "pct_of_target": 65.6}  # 4 lines, 3 orders
 
 
 def test_filters_and_breakdowns(warehouse):
     lines = data.load_sales_lines()
     bangkok = data.filter_lines(lines, 2026, regions=["Bangkok"])
-    assert sorted(bangkok["order_id"]) == ["O1", "O3"]
+    assert sorted(bangkok["order_id"]) == ["O1-1", "O1-2", "O3-1"]
+    assert data.revenue_by(bangkok, "region")["orders"].tolist() == [2]
     by_course = data.revenue_by(data.filter_lines(lines, 2026), "course_name")
-    assert sorted(by_course[["course_name", "revenue"]].values.tolist()) == [["Course A", 5000.0], ["Course B", 5000.0]]
+    assert sorted(by_course[["course_name", "revenue"]].values.tolist()) == [["Course A", 5000.0], ["Course B", 5500.0]]
 
 
 def test_monthly_revenue_has_all_twelve_fiscal_months(warehouse):
@@ -96,7 +99,8 @@ def test_monthly_revenue_has_all_twelve_fiscal_months(warehouse):
     assert len(monthly) == 12
     assert monthly["month_start"].iloc[0].strftime("%Y-%m") == "2025-10"  # fiscal year starts in October
     assert monthly["month_start"].iloc[-1].strftime("%Y-%m") == "2026-09"
-    assert monthly["revenue"].sum() == 10000.0 and (monthly["revenue"] == 0).sum() == 9
+    assert monthly["revenue"].sum() == 10500.0 and (monthly["revenue"] == 0).sum() == 9
+    assert monthly.loc[0, "orders"] == 1  # October: one order with two lines
 
 
 def test_default_fiscal_year_is_latest_finished_year(warehouse):
@@ -117,7 +121,7 @@ def test_app_renders_and_filters(warehouse):
     assert at.selectbox(key="fy").value in (2026, 2027)
     at.selectbox(key="fy").set_value(2026).run()
     metrics = {m.label: m.value for m in at.metric}
-    assert metrics["Revenue"] == "฿10,000" and metrics["Target"] == "฿16,000" and metrics["% of target"] == "62.5%"
+    assert metrics["Revenue"] == "฿10,500" and metrics["Orders"] == "3" and metrics["% of target"] == "65.6%"
     at.multiselect(key="regions").set_value(["North"]).run()
     metrics = {m.label: m.value for m in at.metric}
     assert metrics["Revenue"] == "฿5,000" and metrics["Target"] == "฿16,000"  # target ignores region

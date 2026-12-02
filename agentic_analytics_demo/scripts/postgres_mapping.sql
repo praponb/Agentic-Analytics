@@ -16,7 +16,8 @@ SELECT
                                                                                AS channel_type,
     l.seats                                                                    AS quantity,
     CAST(round(l.unit_price * (1 - l.discount_pct / 100), 2) AS DECIMAL(12, 2)) AS unit_price,
-    CAST(l.seats * round(l.unit_price * (1 - l.discount_pct / 100), 2) AS DECIMAL(14, 2)) AS amount
+    CAST(l.seats * round(l.unit_price * (1 - l.discount_pct / 100), 2) AS DECIMAL(14, 2)) AS amount,
+    o.order_number                                                             AS order_number
 FROM src.sales.order_lines l
 JOIN src.sales.orders      o USING (order_id)
 JOIN src.sales.sales_reps  r ON r.rep_code = o.rep_code

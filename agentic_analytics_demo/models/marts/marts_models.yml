@@ -25,8 +25,11 @@ models:
     description: "Sales transactions (grain: one row per order line). Amounts in THB, no discounts modelled."
     columns:
       - name: order_id
-        description: "Order identifier"
+        description: "Order line identifier"
         data_tests: [unique, not_null]
+      - name: order_number
+        description: "Order the line belongs to; count distinct values for the number of orders"
+        data_tests: [not_null]
       - name: date_key
         description: "FK to dim_date (YYYYMMDD)"
         data_tests:

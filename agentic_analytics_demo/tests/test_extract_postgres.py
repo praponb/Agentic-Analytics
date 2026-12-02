@@ -16,7 +16,7 @@ MAPPING = """
 CREATE VIEW sales AS
 SELECT order_no AS "Order ID", CAST(ordered_at AS DATE) AS sale_date, rep AS rep_id, rep_full AS rep_name,
        area AS region, product AS course_name, channel AS channel_type, qty AS quantity,
-       price AS unit_price, qty * price AS amount
+       price AS unit_price, qty * price AS amount, order_no AS order_number
 FROM src.erp.order_lines;
 CREATE VIEW targets AS
 SELECT rep AS rep_id, rep_full AS rep_name, fy AS fiscal_year, goal AS annual_target FROM src.erp.rep_goals;
@@ -50,7 +50,7 @@ def test_extract_writes_the_mock_lake_contract(source, tmp_path):
         columns = [d[0] for d in con.description]
         targets = con.execute(f"SELECT * FROM read_csv_auto('{lake}/sales_targets.csv') ORDER BY 1").fetchall()
     assert columns == ep.SALES_COLUMNS
-    assert sales[0][0] == "A-1" and str(sales[0][1]) == "2026-10-05" and sales[0][-1] == 2000.0
+    assert sales[0][0] == "A-1" and str(sales[0][1]) == "2026-10-05" and sales[0][-2] == 2000.0 and sales[0][-1] == "A-1"
     assert [t[0] for t in targets] == ["R1", "R2"]
 
 
@@ -130,7 +130,8 @@ def test_real_mapping_on_demo_erp_shape(tmp_path, monkeypatch):
     with duckdb.connect() as con:
         row = con.execute(f"SELECT * FROM read_parquet('{lake}/raw_sales_2026.parquet')").fetchone()
         target = con.execute(f"SELECT * FROM read_csv_auto('{lake}/sales_targets.csv')").fetchone()
-    order_id, sale_date, rep_id, rep_name, region, course, channel, qty, unit_price, amount = row
+    order_id, sale_date, rep_id, rep_name, region, course, channel, qty, unit_price, amount, _ = row
+    assert row[-1] == "SO-2610-00001"  # order_number
     assert (order_id, rep_id, rep_name, region, course, channel, qty) == (
         "SO-2610-00001-1", "REP01", "Boonsom", "North", "Power BI Essentials", "Public", 3)
     assert str(sale_date) == "2026-10-01"  # 18:00 UTC on 30 Sep = 01:00 on 1 Oct in Bangkok (FY2027)

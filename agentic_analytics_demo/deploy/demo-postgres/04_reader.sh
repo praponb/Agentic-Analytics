@@ -8,4 +8,5 @@ ALTER ROLE dashboard_reader SET default_transaction_read_only = on;
 GRANT CONNECT ON DATABASE sales_demo TO dashboard_reader;
 GRANT USAGE ON SCHEMA sales TO dashboard_reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA sales TO dashboard_reader;
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA sales FROM PUBLIC;  -- only the feeder (superuser) adds orders
 SQL

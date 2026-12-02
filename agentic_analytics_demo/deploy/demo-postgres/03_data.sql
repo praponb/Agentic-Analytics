@@ -1,4 +1,4 @@
--- Mock data: exactly 10,000 order lines from 2025-01-01 to 2026-12-01 (Bangkok time).
+-- Mock data (uses sales.add_random_order from 02_functions.sql): exactly 10,000 order lines from 2025-01-01 to 2026-12-01 (Bangkok time).
 -- Deterministic (setseed), so every fresh volume gets the same data.
 -- Reps, regions, courses and channels match the dashboard's dbt accepted_values.
 
@@ -39,60 +39,18 @@ DECLARE
     last_day     constant date := date '2026-12-01';
     span         int := last_day - first_day;
     lines        int := 0;
-    n            int := 0;
     d            date;
-    cust_id      int;
-    cust         record;
-    rep          text;
-    chan         text;
-    n_lines      int;
-    course       record;
-    seats        int;
-    price        numeric;
-    disc         numeric;
-    used         text[];
 BEGIN
     WHILE lines < target_lines LOOP
         -- Business grows over time (later days more likely); Songkran week and New Year are quiet; no weekends.
         d := first_day + floor(span * power(random(), 0.8))::int;
         CONTINUE WHEN extract(isodow FROM d) >= 6;
         CONTINUE WHEN (to_char(d, 'MM-DD') BETWEEN '04-10' AND '04-17' OR to_char(d, 'MM-DD') >= '12-24') AND random() < 0.7;
-
-        n := n + 1;
-        cust_id := 1 + floor(random() * 300)::int;  -- drawn once (random() in a WHERE runs per row)
-        SELECT * INTO STRICT cust FROM sales.customers WHERE customer_id = cust_id;
-        -- 70% of deals go to the rep based in the customer's region (if there is one).
-        SELECT rep_code INTO rep FROM sales.sales_reps WHERE home_region_id = cust.region_id;
-        IF rep IS NULL OR random() < 0.3 THEN
-            rep := (ARRAY['REP01', 'REP01', 'REP02', 'REP02', 'REP03', 'REP04'])[1 + floor(random() * 6)::int];
-        END IF;
-        chan := (ARRAY['PUBLIC', 'PUBLIC', 'HYBRID', 'INHOUSE'])[1 + floor(random() * 4)::int];
-
-        INSERT INTO sales.orders VALUES (
-            n,
-            'SO-' || to_char(d, 'YYMM') || '-' || lpad(n::text, 5, '0'),
-            cust.customer_id, rep, chan,
-            CASE WHEN random() < 0.03 THEN 'cancelled' WHEN d < last_day - 30 THEN 'invoiced' ELSE 'confirmed' END,
-            (d + time '09:00' + random() * interval '8 hours') AT TIME ZONE 'Asia/Bangkok'
+        lines := lines + sales.add_random_order(
+            (d + time '09:00' + random() * interval '8 hours') AT TIME ZONE 'Asia/Bangkok',
+            target_lines - lines,
+            CASE WHEN random() < 0.03 THEN 'cancelled' WHEN d < last_day - 30 THEN 'invoiced' ELSE 'confirmed' END
         );
-
-        n_lines := least(target_lines - lines, CASE WHEN chan = 'INHOUSE' THEN 1 + floor(random() * 2)::int ELSE 1 + floor(random() * 3)::int END);
-        used := '{}';
-        FOR i IN 1..n_lines LOOP
-            SELECT * INTO course FROM sales.courses WHERE NOT (course_code = ANY (used)) ORDER BY random() LIMIT 1;
-            used := used || course.course_code;
-            IF chan = 'INHOUSE' THEN
-                seats := 1;  -- one private session for a group
-                price := round(course.inhouse_price * (0.85 + random() * 0.3)::numeric, -3);
-            ELSE
-                seats := CASE WHEN chan = 'HYBRID' THEN 2 + floor(random() * 9)::int ELSE 1 + floor(power(random(), 1.6) * 12)::int END;
-                price := course.list_price_per_seat;
-            END IF;
-            IF d >= date '2026-01-01' THEN price := round(price * 1.05, -1); END IF;  -- 2026 price list
-            disc := (ARRAY[0, 0, 0, 0, 0, 0, 0, 5, 5, 10])[1 + floor(random() * 10)::int];
-            INSERT INTO sales.order_lines VALUES (n, i, course.course_code, seats, price, disc);
-        END LOOP;
-        lines := lines + n_lines;
     END LOOP;
 END $$;
 

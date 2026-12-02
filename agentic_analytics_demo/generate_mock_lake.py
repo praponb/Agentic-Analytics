@@ -20,7 +20,8 @@ def main() -> None:
         con.execute(
             f"""
             COPY (
-                SELECT * FROM (VALUES
+                -- order_number groups lines into orders; the mock has one line per order
+                SELECT *, "Order ID" AS order_number FROM (VALUES
                     -- Late FY2025 (Sep 2025)
                     ('ORD-2025-001', DATE '2025-09-15', 'REP01', 'Boonsom', 'Bangkok',   'Power BI Essentials', 'Public',   5,  6500.0,  32500.0),
                     ('ORD-2025-002', DATE '2025-09-28', 'REP02', 'Wipa',    'Central',   'Python for Data',     'In-house', 1, 45000.0,  45000.0),

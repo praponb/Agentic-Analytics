@@ -395,6 +395,13 @@ A small web page for one trusted viewer, built on the marts from step 6 of Secti
 
 ### 11.2 Files
 
+**Order number (differs from the reference project):** real orders can have several lines, so the dashboard counts **orders** as distinct `order_number` values and treats `order_id` as the order-line ID. Section 11 adds this column all the way through:
+- `generate_mock_lake.py` writes `order_number` (equal to `Order ID`, since the mock data has one line per order).
+- `models/staging/sources.yml`, `stg_data_lake__raw_sales_2026.sql` and `schema.yml` pass it through, with a `not_null` test.
+- `models/marts/fact_sales.sql` and `marts_models.yml` carry it into the mart, also with a `not_null` test.
+
+Nothing is removed or renamed, so Sections 4–9 work unchanged.
+
 Add the optional dependency group to `pyproject.toml` and refresh the lock file (`uv lock`):
 
 ```toml
@@ -438,7 +445,7 @@ browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel 
 refresher (every hour: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse`
 ```
 
-The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step reads PostgreSQL (`REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py`). Until a real database is connected, that is **`demo-postgres`**: a mock training-company ERP with 10,000 order lines (1 January 2025 to 30 November 2026), loaded once when its volume is created. It is reachable only on the server's `127.0.0.1:55432`, for psql or DBeaver over an SSH tunnel.
+The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step reads PostgreSQL (`REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py`). Until a real database is connected, that is **`demo-postgres`**: a mock training-company ERP with 10,000 order lines (1 January 2025 to 30 November 2026), loaded once when its volume is created. The **`demo-feeder`** service calls `sales.add_demo_orders()` at :55 every hour (Bangkok time), adding 2–5 orders, so each refresh on the hour shows new data. The database is reachable only on the server's `127.0.0.1:55432`, for psql or DBeaver over an SSH tunnel.
 
 - **Secrets:** on first deploy, `deploy.sh` creates `deploy/demo-postgres.env` (superuser and reader passwords) and `deploy/source.env` (the refresher's read-only login), both mode 600. They are never copied, overwritten or committed, and never printed.
 - **Healthy:** the database counts as healthy only once its init finished (the reader login is created last). If init fails, delete the `demo-pgdata` volume and deploy again.
@@ -446,14 +453,16 @@ The data lives in the `warehouse` volume, so it survives redeploys. On first sta
   1. Put its read-only login into `deploy/source.env` on the server.
   2. Run `docker compose exec refresher python scripts/extract_postgres.py --inspect`.
   3. Adapt `scripts/postgres_mapping.sql`.
-  4. Remove the `demo-postgres` service and the refresher's `depends_on`, then deploy.
+  4. Remove the `demo-postgres` and `demo-feeder` services and the refresher's `depends_on`, then deploy.
 - **Date range:** `dim_date` covers 2025–2027. Widen it if the source has older or later sales.
 
 <<PFILE:deploy/demo-postgres/01_schema.sql:sql>>
 
-<<PFILE:deploy/demo-postgres/02_data.sql:sql>>
+<<PFILE:deploy/demo-postgres/02_functions.sql:sql>>
 
-<<PFILE:deploy/demo-postgres/03_reader.sh:bash>>
+<<PFILE:deploy/demo-postgres/03_data.sql:sql>>
+
+<<PFILE:deploy/demo-postgres/04_reader.sh:bash>>
 
 The hostname, server and tunnel ID below are this deployment's values (`agentic-dashboard.praponb.com`, `prapon@192.168.1.49`); replace them for your own. Order matters: **create the Access application before the DNS record**, so the hostname is never reachable without a login.
 
@@ -464,7 +473,7 @@ The hostname, server and tunnel ID below are this deployment's values (`agentic-
    cloudflared tunnel --config deploy/cloudflared/config.yml route dns <id> <hostname>
    ```
    Put the ID into `deploy/cloudflared/config.yml`. Keep the credentials file out of git. Always pass `--config` and the ID: if `~/.cloudflared/config.yml` names another tunnel, `route dns <name> <host>` routes to *that* tunnel.
-3. **Deploy:** `deploy/deploy.sh` copies the project to the server (no venv, data or secrets), sends the credentials file with mode 600, builds the images and starts the four containers (`demo-postgres`, `refresher`, `dashboard`, `tunnel`). Re-run it to update. To refresh outside the schedule: `docker compose exec refresher python scripts/refresh_warehouse.py --once`.
+3. **Deploy:** `deploy/deploy.sh` copies the project to the server (no venv, data or secrets), sends the credentials file with mode 600, builds the images and starts the five containers (`demo-postgres`, `demo-feeder`, `refresher`, `dashboard`, `tunnel`). Re-run it to update. To refresh outside the schedule: `docker compose exec refresher python scripts/refresh_warehouse.py --once`.
 
 <<PFILE:Dockerfile.dashboard:dockerfile>>
 
