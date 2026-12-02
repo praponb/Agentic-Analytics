@@ -4611,7 +4611,7 @@ browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel 
 refresher (every hour: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse`
 ```
 
-The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step reads PostgreSQL (`REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py`). Until a real database is connected, that is **`demo-postgres`**: a mock training-company ERP with 10,000 order lines (1 January 2025 to 30 November 2026), loaded once when its volume is created. The **`demo-feeder`** service calls `sales.add_demo_orders()` at :55 every hour (Bangkok time), adding 2–5 orders, so each refresh on the hour shows new data. The database is reachable only on the server's `127.0.0.1:55432`, for psql or DBeaver over an SSH tunnel.
+The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step reads PostgreSQL (`REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py`). Until a real database is connected, that is **`demo-postgres`**: a mock training-company ERP, loaded once when its volume is created. It holds about 50,000 order lines in 26,652 orders, from 3 January 2022 to 30 November 2026, with 500 customers, 8 reps and 10 courses. Reps join and leave and courses launch and retire over time; the generator only uses reps employed and courses on sale on each order's date. The **`demo-feeder`** service calls `sales.add_demo_orders()` at :55 every hour (Bangkok time), adding 2–5 orders, so each refresh on the hour shows new data. The database is reachable only on the server's `127.0.0.1:55432`, for psql or DBeaver over an SSH tunnel.
 
 - **Secrets:** on first deploy, `deploy.sh` creates `deploy/demo-postgres.env` (superuser and reader passwords) and `deploy/source.env` (the refresher's read-only login), both mode 600. They are never copied, overwritten or committed, and never printed.
 - **Healthy:** the database counts as healthy only once its init finished (the reader login is created last). If init fails, delete the `demo-pgdata` volume and deploy again.
@@ -4620,7 +4620,7 @@ The data lives in the `warehouse` volume, so it survives redeploys. On first sta
   2. Run `docker compose exec refresher python scripts/extract_postgres.py --inspect`.
   3. Adapt `scripts/postgres_mapping.sql`.
   4. Remove the `demo-postgres` and `demo-feeder` services and the refresher's `depends_on`, then deploy.
-- **Date range:** `dim_date` covers 2025–2027. Widen it if the source has older or later sales.
+- **Date range:** `dim_date` covers fiscal years FY2020–FY2035 (1 October 2019 to 30 September 2035). Sales outside that range fail the `fact_sales` → `dim_date` relationships test, so the refresh stops instead of silently dropping rows.
 
 **`deploy/demo-postgres/01_schema.sql`**
 
@@ -4643,7 +4643,8 @@ CREATE TABLE sales.sales_reps (
     email          text NOT NULL UNIQUE,
     home_region_id smallint NOT NULL REFERENCES sales.regions,
     hired_on       date NOT NULL,
-    is_active      boolean NOT NULL DEFAULT true
+    left_on        date,                          -- NULL while still employed
+    is_active      boolean GENERATED ALWAYS AS (left_on IS NULL) STORED
 );
 
 CREATE TABLE sales.courses (
@@ -4651,7 +4652,9 @@ CREATE TABLE sales.courses (
     title               text NOT NULL UNIQUE,
     category            text NOT NULL,
     list_price_per_seat numeric(10,2) NOT NULL,  -- public / hybrid classes, per seat
-    inhouse_price       numeric(10,2) NOT NULL   -- private class at the customer, per session
+    inhouse_price       numeric(10,2) NOT NULL,  -- private class at the customer, per session
+    launched_on         date NOT NULL,
+    retired_on          date                     -- NULL while still on sale
 );
 
 CREATE TABLE sales.customers (
@@ -4673,7 +4676,7 @@ CREATE TABLE sales.orders (
 );
 
 CREATE TABLE sales.order_lines (
-    order_id     integer NOT NULL REFERENCES sales.orders,
+    order_id     integer NOT NULL REFERENCES sales.orders ON UPDATE CASCADE,
     line_no      smallint NOT NULL,
     course_code  text NOT NULL REFERENCES sales.courses,
     seats        integer NOT NULL CHECK (seats > 0),
@@ -4702,33 +4705,54 @@ CREATE INDEX ON sales.orders (rep_code);
 -- CREATE OR REPLACE, so it can also be re-applied to an existing database:
 --   docker compose exec -T demo-postgres psql -U postgres -d sales_demo < demo-postgres/02_functions.sql
 
+-- Price list by year (2024 = 1.00).
+CREATE OR REPLACE FUNCTION sales.price_factor(d date) RETURNS numeric LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE WHEN d < date '2023-01-01' THEN 0.90
+                WHEN d < date '2024-01-01' THEN 0.95
+                WHEN d < date '2026-01-01' THEN 1.00
+                ELSE 1.05 END
+$$;
+
 -- Adds one random order at p_at with up to p_max_lines lines; returns the number of lines added.
+-- Uses only customers that existed, reps employed and courses on sale at that date.
 CREATE OR REPLACE FUNCTION sales.add_random_order(p_at timestamptz, p_max_lines int, p_status text)
 RETURNS int LANGUAGE plpgsql AS $$
 DECLARE
     d       date := (p_at AT TIME ZONE 'Asia/Bangkok')::date;
     n       int;
-    cust_id int;
     cust    record;
     rep     text;
     chan    text;
     n_lines int;
+    added   int := 0;
     course  record;
     seats   int;
     price   numeric;
     disc    numeric;
     used    text[] := '{}';
 BEGIN
-    SELECT coalesce(max(order_id), 0) + 1 INTO n FROM sales.orders;
-    cust_id := 1 + floor(random() * (SELECT count(*) FROM sales.customers))::int;  -- drawn once
-    SELECT * INTO STRICT cust FROM sales.customers WHERE customer_id = cust_id;
-    -- 70% of deals go to the rep based in the customer's region (if there is one).
-    SELECT rep_code INTO rep FROM sales.sales_reps WHERE home_region_id = cust.region_id AND is_active;
-    IF rep IS NULL OR random() < 0.3 THEN
-        rep := (ARRAY['REP01', 'REP01', 'REP02', 'REP02', 'REP03', 'REP04'])[1 + floor(random() * 6)::int];
+    SELECT * INTO cust FROM sales.customers WHERE created_at <= p_at ORDER BY random() LIMIT 1;
+    IF NOT FOUND THEN
+        SELECT * INTO STRICT cust FROM sales.customers ORDER BY created_at LIMIT 1;
+    END IF;
+    -- 70% of deals go to a rep based in the customer's region; otherwise any rep (Boonsom, the senior
+    -- rep, twice as likely). Only reps employed on that day.
+    IF random() < 0.7 THEN
+        SELECT rep_code INTO rep FROM sales.sales_reps
+        WHERE home_region_id = cust.region_id AND hired_on <= d AND (left_on IS NULL OR left_on > d)
+        ORDER BY random() LIMIT 1;
+    END IF;
+    IF rep IS NULL THEN
+        SELECT rep_code INTO rep FROM sales.sales_reps
+        WHERE hired_on <= d AND (left_on IS NULL OR left_on > d)
+        ORDER BY random() * CASE WHEN rep_code = 'REP01' THEN 0.5 ELSE 1 END LIMIT 1;
+    END IF;
+    IF rep IS NULL THEN
+        RETURN 0;  -- nobody employed that day
     END IF;
     chan := (ARRAY['PUBLIC', 'PUBLIC', 'HYBRID', 'INHOUSE'])[1 + floor(random() * 4)::int];
 
+    SELECT coalesce(max(order_id), 0) + 1 INTO n FROM sales.orders;
     INSERT INTO sales.orders VALUES (
         n, 'SO-' || to_char(d, 'YYMM') || '-' || lpad(n::text, greatest(5, length(n::text)), '0'),
         cust.customer_id, rep, chan, p_status, p_at
@@ -4736,7 +4760,10 @@ BEGIN
 
     n_lines := least(p_max_lines, CASE WHEN chan = 'INHOUSE' THEN 1 + floor(random() * 2)::int ELSE 1 + floor(random() * 3)::int END);
     FOR i IN 1..n_lines LOOP
-        SELECT * INTO course FROM sales.courses WHERE NOT (course_code = ANY (used)) ORDER BY random() LIMIT 1;
+        SELECT * INTO course FROM sales.courses
+        WHERE launched_on <= d AND (retired_on IS NULL OR retired_on > d) AND NOT (course_code = ANY (used))
+        ORDER BY random() LIMIT 1;
+        EXIT WHEN NOT FOUND;
         used := used || course.course_code;
         IF chan = 'INHOUSE' THEN
             seats := 1;  -- one private session for a group
@@ -4745,11 +4772,79 @@ BEGIN
             seats := CASE WHEN chan = 'HYBRID' THEN 2 + floor(random() * 9)::int ELSE 1 + floor(power(random(), 1.6) * 12)::int END;
             price := course.list_price_per_seat;
         END IF;
-        IF d >= date '2026-01-01' THEN price := round(price * 1.05, -1); END IF;  -- 2026 price list
+        price := round(price * sales.price_factor(d), -1);
         disc := (ARRAY[0, 0, 0, 0, 0, 0, 0, 5, 5, 10])[1 + floor(random() * 10)::int];
         INSERT INTO sales.order_lines VALUES (n, i, course.course_code, seats, price, disc);
+        added := added + 1;
     END LOOP;
-    RETURN n_lines;
+    IF added = 0 THEN  -- no course on sale that day
+        DELETE FROM sales.orders WHERE order_id = n;
+    END IF;
+    RETURN added;
+END $$;
+
+-- Initial load: exactly p_lines order lines between p_first and p_last (Bangkok business hours).
+-- Business grows over time (p_growth < 1 favours later days); Songkran week and New Year are quiet;
+-- no weekends. Orders older than 30 days are invoiced; 3% are cancelled.
+CREATE OR REPLACE FUNCTION sales.generate_orders(p_first date, p_last date, p_lines int, p_growth float8 DEFAULT 0.7)
+RETURNS int LANGUAGE plpgsql AS $$
+DECLARE
+    span  int := p_last - p_first;
+    lines int := 0;
+    d     date;
+BEGIN
+    WHILE lines < p_lines LOOP
+        d := p_first + floor(span * power(random(), p_growth))::int;
+        CONTINUE WHEN extract(isodow FROM d) >= 6;
+        CONTINUE WHEN (to_char(d, 'MM-DD') BETWEEN '04-10' AND '04-17' OR to_char(d, 'MM-DD') >= '12-24') AND random() < 0.7;
+        lines := lines + sales.add_random_order(
+            (d + time '09:00' + random() * interval '8 hours') AT TIME ZONE 'Asia/Bangkok',
+            p_lines - lines,
+            CASE WHEN random() < 0.03 THEN 'cancelled' WHEN d < p_last - 30 THEN 'invoiced' ELSE 'confirmed' END
+        );
+    END LOOP;
+    RETURN lines;
+END $$;
+
+-- Renumbers all orders in date order (order_id 1 = oldest) and rebuilds the order numbers.
+-- order_lines follows through ON UPDATE CASCADE. Used once after the initial load.
+CREATE OR REPLACE FUNCTION sales.renumber_orders() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE sales.orders SET order_id = -order_id, order_number = 'tmp-' || order_id;
+    WITH m AS (SELECT order_id, row_number() OVER (ORDER BY ordered_at, order_id DESC)::int AS n FROM sales.orders)
+    UPDATE sales.orders o
+    SET order_id = m.n,
+        order_number = 'SO-' || to_char(o.ordered_at AT TIME ZONE 'Asia/Bangkok', 'YYMM') || '-'
+                       || lpad(m.n::text, greatest(5, length(m.n::text)), '0')
+    FROM m WHERE o.order_id = m.order_id;
+END $$;
+
+-- Targets per rep and fiscal year (October-September, named by its end year).
+-- Past years: 90-115% of what the rep actually sold, so % of target varies.
+-- Current year (in progress): last year's actual + 10%, for reps still employed.
+CREATE OR REPLACE FUNCTION sales.recompute_targets(p_today date) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE
+    cur_fy int := extract(year FROM p_today)::int + CASE WHEN extract(month FROM p_today) >= 10 THEN 1 ELSE 0 END;
+BEGIN
+    DELETE FROM sales.rep_targets;
+    WITH actual AS (
+        SELECT o.rep_code,
+               extract(year FROM o.ordered_at AT TIME ZONE 'Asia/Bangkok')::int
+                 + CASE WHEN extract(month FROM o.ordered_at AT TIME ZONE 'Asia/Bangkok') >= 10 THEN 1 ELSE 0 END AS fiscal_year,
+               sum(l.seats * l.unit_price * (1 - l.discount_pct / 100)) AS net
+        FROM sales.orders o JOIN sales.order_lines l USING (order_id)
+        WHERE o.status <> 'cancelled'
+        GROUP BY 1, 2
+    )
+    INSERT INTO sales.rep_targets
+    SELECT rep_code, fiscal_year, round(net * (0.9 + random() * 0.25)::numeric, -4)
+    FROM actual WHERE fiscal_year < cur_fy
+    UNION ALL
+    SELECT r.rep_code, cur_fy, round(coalesce(a.net * 1.1, 3000000), -4)
+    FROM sales.sales_reps r
+    LEFT JOIN actual a ON a.rep_code = r.rep_code AND a.fiscal_year = cur_fy - 1
+    WHERE r.left_on IS NULL OR r.left_on > p_today;
+    RETURN (SELECT count(*) FROM sales.rep_targets);
 END $$;
 
 -- Demo feeder: 2-5 new orders (3% cancelled) timed within the last 50 minutes. Returns a log line.
@@ -4770,78 +4865,55 @@ END $$;
 **`deploy/demo-postgres/03_data.sql`**
 
 ```sql
--- Mock data (uses sales.add_random_order from 02_functions.sql): exactly 10,000 order lines from 2025-01-01 to 2026-12-01 (Bangkok time).
--- Deterministic (setseed), so every fresh volume gets the same data.
--- Reps, regions, courses and channels match the dashboard's dbt accepted_values.
+-- Mock data, about 50,000 order lines from 2022-01-01 to 2026-12-01 (Bangkok time), generated by
+-- the functions in 02_functions.sql. Deterministic (setseed), so every fresh volume gets the same data.
+-- Rep first names, regions, course titles and channels match the dashboard's dbt accepted_values.
 
 SELECT setseed(0.20261202);
 
 INSERT INTO sales.regions VALUES
     (1, 'Bangkok'), (2, 'Central'), (3, 'East'), (4, 'North'), (5, 'Northeast'), (6, 'South');
 
-INSERT INTO sales.sales_reps VALUES
-    ('REP01', 'Boonsom', 'Rattanakul', 'boonsom@example.com', 1, '2021-03-01', true),
-    ('REP02', 'Wipa',    'Srisuk',     'wipa@example.com',    2, '2022-06-15', true),
-    ('REP03', 'Somchai', 'Jaidee',     'somchai@example.com', 4, '2023-01-09', true),
-    ('REP04', 'Napa',    'Thongdee',   'napa@example.com',    6, '2024-08-01', true);
+-- 8 reps over the years: Chaiwat (North) left end-2022 and Somchai took over; Arthit (East) left mid-2024.
+INSERT INTO sales.sales_reps (rep_code, first_name, last_name, email, home_region_id, hired_on, left_on) VALUES
+    ('REP01', 'Boonsom', 'Rattanakul', 'boonsom@example.com', 1, '2021-03-01', NULL),
+    ('REP02', 'Wipa',    'Srisuk',     'wipa@example.com',    2, '2022-06-15', NULL),
+    ('REP03', 'Somchai', 'Jaidee',     'somchai@example.com', 4, '2023-01-09', NULL),
+    ('REP04', 'Napa',    'Thongdee',   'napa@example.com',    6, '2024-08-01', NULL),
+    ('REP05', 'Kanya',   'Wongsa',     'kanya@example.com',   5, '2021-11-01', NULL),
+    ('REP06', 'Arthit',  'Chaiyo',     'arthit@example.com',  3, '2021-08-16', '2024-06-01'),
+    ('REP07', 'Pim',     'Saelim',     'pim@example.com',     2, '2025-02-03', NULL),
+    ('REP08', 'Chaiwat', 'Boonmee',    'chaiwat@example.com', 4, '2021-06-01', '2023-01-01');
 
+-- 10 courses: Fabric, AI & Copilot, Data Storytelling and Power Automate launched over time;
+-- Tableau Fundamentals was retired at the end of 2024.
 INSERT INTO sales.courses VALUES
-    ('PBI-101', 'Power BI Essentials', 'Analytics',   6500, 55000),
-    ('PY-201',  'Python for Data',     'Programming', 7500, 60000),
-    ('FAB-301', 'Microsoft Fabric',    'Analytics',   9500, 72000),
-    ('XLS-110', 'Excel Advanced',      'Office',      4500, 45000),
-    ('AI-150',  'AI & Copilot',        'AI',          8900, 75000),
-    ('DM-120',  'Digital Marketing',   'Marketing',   5900, 50000);
+    ('PBI-101', 'Power BI Essentials',  'Analytics',   6500, 55000, '2019-01-01', NULL),
+    ('PY-201',  'Python for Data',      'Programming', 7500, 60000, '2020-01-01', NULL),
+    ('FAB-301', 'Microsoft Fabric',     'Analytics',   9500, 72000, '2023-11-15', NULL),
+    ('XLS-110', 'Excel Advanced',       'Office',      4500, 45000, '2018-01-01', NULL),
+    ('AI-150',  'AI & Copilot',         'AI',          8900, 75000, '2023-06-01', NULL),
+    ('DM-120',  'Digital Marketing',    'Marketing',   5900, 50000, '2019-06-01', NULL),
+    ('SQL-110', 'SQL for Analysts',     'Programming', 5500, 48000, '2021-01-01', NULL),
+    ('TAB-101', 'Tableau Fundamentals', 'Analytics',   6900, 56000, '2020-06-01', '2025-01-01'),
+    ('DS-130',  'Data Storytelling',    'Analytics',   5200, 46000, '2022-09-01', NULL),
+    ('PA-140',  'Power Automate',       'Office',      6200, 52000, '2024-03-01', NULL);
 
--- 300 customers: 10 prefixes x 10 industries x 3 legal forms; Bangkok-heavy, like the real market.
+-- 500 customers (10 prefixes x 10 industries x 5 legal forms), Bangkok-heavy like the real market,
+-- joining from 2021 to mid-2026 (more of them early).
 INSERT INTO sales.customers
 SELECT row_number() OVER () AS customer_id,
        p || ' ' || i || ' ' || f AS company_name,
        (ARRAY['Enterprise', 'SME', 'SME', 'Government', 'Education'])[1 + floor(random() * 5)::int],
        (ARRAY[1, 1, 1, 1, 2, 2, 3, 4, 5, 6])[1 + floor(random() * 10)::int],
-       timestamptz '2023-01-01 00:00+07' + random() * interval '700 days'
+       timestamptz '2021-01-01 00:00+07' + power(random(), 1.5) * interval '1990 days'
 FROM unnest(ARRAY['Siam', 'Chao Phraya', 'Lanna', 'Isan', 'Andaman', 'Rattanakosin', 'Krungthep', 'Mekong', 'Ayutthaya', 'Sukhothai']) p,
      unnest(ARRAY['Logistics', 'Foods', 'Bank', 'Hospital', 'University', 'Retail', 'Energy', 'Telecom', 'Insurance', 'Motors']) i,
-     unnest(ARRAY['Co., Ltd.', 'PCL', 'Group']) f;
+     unnest(ARRAY['Co., Ltd.', 'PCL', 'Group', 'Holdings', 'International']) f;
 
-DO $$
-DECLARE
-    target_lines constant int := 10000;
-    first_day    constant date := date '2025-01-01';
-    last_day     constant date := date '2026-12-01';
-    span         int := last_day - first_day;
-    lines        int := 0;
-    d            date;
-BEGIN
-    WHILE lines < target_lines LOOP
-        -- Business grows over time (later days more likely); Songkran week and New Year are quiet; no weekends.
-        d := first_day + floor(span * power(random(), 0.8))::int;
-        CONTINUE WHEN extract(isodow FROM d) >= 6;
-        CONTINUE WHEN (to_char(d, 'MM-DD') BETWEEN '04-10' AND '04-17' OR to_char(d, 'MM-DD') >= '12-24') AND random() < 0.7;
-        lines := lines + sales.add_random_order(
-            (d + time '09:00' + random() * interval '8 hours') AT TIME ZONE 'Asia/Bangkok',
-            target_lines - lines,
-            CASE WHEN random() < 0.03 THEN 'cancelled' WHEN d < last_day - 30 THEN 'invoiced' ELSE 'confirmed' END
-        );
-    END LOOP;
-END $$;
-
--- Targets per rep and fiscal year, set near what each rep actually sold (90-115%) so % of target varies.
--- FY2025 (Oct 2024 - Sep 2025) has data from January only; FY2027 is in progress, so its target is
--- based on FY2026 plus 10% growth.
-WITH actual AS (
-    SELECT o.rep_code,
-           extract(year FROM o.ordered_at AT TIME ZONE 'Asia/Bangkok')::int
-             + CASE WHEN extract(month FROM o.ordered_at AT TIME ZONE 'Asia/Bangkok') >= 10 THEN 1 ELSE 0 END AS fiscal_year,
-           sum(l.seats * l.unit_price * (1 - l.discount_pct / 100)) AS net
-    FROM sales.orders o JOIN sales.order_lines l USING (order_id)
-    WHERE o.status <> 'cancelled'
-    GROUP BY 1, 2
-)
-INSERT INTO sales.rep_targets
-SELECT rep_code, fiscal_year, round(net * (0.9 + random() * 0.25)::numeric, -4) FROM actual WHERE fiscal_year IN (2025, 2026)
-UNION ALL
-SELECT rep_code, 2027, round(net * 1.1, -4) FROM actual WHERE fiscal_year = 2026;
+SELECT sales.generate_orders(date '2022-01-01', date '2026-12-01', 50000);
+SELECT sales.renumber_orders();
+SELECT sales.recompute_targets(date '2026-12-01');
 
 ANALYZE;
 ```

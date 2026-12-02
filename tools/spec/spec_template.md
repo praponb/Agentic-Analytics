@@ -445,7 +445,7 @@ browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel 
 refresher (every hour: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse`
 ```
 
-The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step reads PostgreSQL (`REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py`). Until a real database is connected, that is **`demo-postgres`**: a mock training-company ERP with 10,000 order lines (1 January 2025 to 30 November 2026), loaded once when its volume is created. The **`demo-feeder`** service calls `sales.add_demo_orders()` at :55 every hour (Bangkok time), adding 2–5 orders, so each refresh on the hour shows new data. The database is reachable only on the server's `127.0.0.1:55432`, for psql or DBeaver over an SSH tunnel.
+The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step reads PostgreSQL (`REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py`). Until a real database is connected, that is **`demo-postgres`**: a mock training-company ERP, loaded once when its volume is created. It holds about 50,000 order lines in 26,652 orders, from 3 January 2022 to 30 November 2026, with 500 customers, 8 reps and 10 courses. Reps join and leave and courses launch and retire over time; the generator only uses reps employed and courses on sale on each order's date. The **`demo-feeder`** service calls `sales.add_demo_orders()` at :55 every hour (Bangkok time), adding 2–5 orders, so each refresh on the hour shows new data. The database is reachable only on the server's `127.0.0.1:55432`, for psql or DBeaver over an SSH tunnel.
 
 - **Secrets:** on first deploy, `deploy.sh` creates `deploy/demo-postgres.env` (superuser and reader passwords) and `deploy/source.env` (the refresher's read-only login), both mode 600. They are never copied, overwritten or committed, and never printed.
 - **Healthy:** the database counts as healthy only once its init finished (the reader login is created last). If init fails, delete the `demo-pgdata` volume and deploy again.
@@ -454,7 +454,7 @@ The data lives in the `warehouse` volume, so it survives redeploys. On first sta
   2. Run `docker compose exec refresher python scripts/extract_postgres.py --inspect`.
   3. Adapt `scripts/postgres_mapping.sql`.
   4. Remove the `demo-postgres` and `demo-feeder` services and the refresher's `depends_on`, then deploy.
-- **Date range:** `dim_date` covers 2025–2027. Widen it if the source has older or later sales.
+- **Date range:** `dim_date` covers fiscal years FY2020–FY2035 (1 October 2019 to 30 September 2035). Sales outside that range fail the `fact_sales` → `dim_date` relationships test, so the refresh stops instead of silently dropping rows.
 
 <<PFILE:deploy/demo-postgres/01_schema.sql:sql>>
 

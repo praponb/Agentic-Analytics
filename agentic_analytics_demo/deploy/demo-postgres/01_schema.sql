@@ -16,7 +16,8 @@ CREATE TABLE sales.sales_reps (
     email          text NOT NULL UNIQUE,
     home_region_id smallint NOT NULL REFERENCES sales.regions,
     hired_on       date NOT NULL,
-    is_active      boolean NOT NULL DEFAULT true
+    left_on        date,                          -- NULL while still employed
+    is_active      boolean GENERATED ALWAYS AS (left_on IS NULL) STORED
 );
 
 CREATE TABLE sales.courses (
@@ -24,7 +25,9 @@ CREATE TABLE sales.courses (
     title               text NOT NULL UNIQUE,
     category            text NOT NULL,
     list_price_per_seat numeric(10,2) NOT NULL,  -- public / hybrid classes, per seat
-    inhouse_price       numeric(10,2) NOT NULL   -- private class at the customer, per session
+    inhouse_price       numeric(10,2) NOT NULL,  -- private class at the customer, per session
+    launched_on         date NOT NULL,
+    retired_on          date                     -- NULL while still on sale
 );
 
 CREATE TABLE sales.customers (
@@ -46,7 +49,7 @@ CREATE TABLE sales.orders (
 );
 
 CREATE TABLE sales.order_lines (
-    order_id     integer NOT NULL REFERENCES sales.orders,
+    order_id     integer NOT NULL REFERENCES sales.orders ON UPDATE CASCADE,
     line_no      smallint NOT NULL,
     course_code  text NOT NULL REFERENCES sales.courses,
     seats        integer NOT NULL CHECK (seats > 0),

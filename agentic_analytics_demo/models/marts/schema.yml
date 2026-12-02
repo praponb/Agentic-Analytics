@@ -1,7 +1,7 @@
 version: 2
 models:
 - name: dim_date
-  description: Date dimension (2025-01-01 to 2027-12-31); fiscal year starts in month
+  description: Date dimension (2019-10-01 to 2035-09-30 = FY2020-FY2035); fiscal year starts in month
     10, named by its end year.
   columns:
   - name: date_key

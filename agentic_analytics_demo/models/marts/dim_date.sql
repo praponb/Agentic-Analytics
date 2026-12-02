@@ -4,13 +4,15 @@
     )
 }}
 
+-- Whole fiscal years FY2020-FY2035 (Oct 2019 - Sep 2035). Sales outside this range fail the
+-- fact_sales -> dim_date relationships test, so the refresh stops instead of dropping rows.
 with date_spine as (
 
     select
         unnest(
             generate_series(
-                cast('2025-01-01' as date),
-                cast('2027-12-31' as date),
+                cast('2019-10-01' as date),
+                cast('2035-09-30' as date),
                 interval '1 day'
             )
         )::date as date_day
