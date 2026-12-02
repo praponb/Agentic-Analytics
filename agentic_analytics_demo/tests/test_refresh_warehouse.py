@@ -1,4 +1,4 @@
-"""Tests for scripts/refresh_warehouse.py (the hosted dashboard's hourly refresh).
+"""Tests for scripts/refresh_warehouse.py (the hosted dashboard's scheduled refresh).
 
 The extract and dbt steps are replaced by tiny fake commands, so these tests need no dbt build.
 """

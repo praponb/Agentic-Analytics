@@ -58,7 +58,9 @@ def refresh_note(status: dict | None, now: datetime, stale_hours: float = 2.0) -
         return "warn", f"The last refresh at {failed} failed; showing data from {shown}."
     if (now - when).total_seconds() > stale_hours * 3600:
         return "warn", f"Data last refreshed {shown}, which is over {stale_hours:g} h ago."
-    return "ok", f"Data refreshed {shown} (hourly)."
+    every = status.get("every_min") or 60
+    cadence = "hourly" if every == 60 else f"every {every:g} min"
+    return "ok", f"Data refreshed {shown} ({cadence})."
 
 
 def _query(sql: str, params: list | None = None) -> pd.DataFrame:

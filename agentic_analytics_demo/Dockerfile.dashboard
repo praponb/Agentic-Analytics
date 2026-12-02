@@ -3,7 +3,7 @@
 # Stage "warehouse" builds the data: it generates the mock data lake and runs `dbt build` on
 # the committed models, so the image build FAILS if any dbt test fails. dbt stays in this stage.
 # Stage "deps" installs only the `dashboard` dependency group (Streamlit + DuckDB, no dbt/MCP).
-# Stage "refresher" rebuilds the warehouse every hour into a shared volume (hosted copy).
+# Stage "refresher" rebuilds the warehouse on a schedule (hosted: every 15 min) into a shared volume.
 # Stage "runtime" (the default target) runs Streamlit as a non-root user. On its own it reads the
 # warehouse.duckdb built into the image; deploy/docker-compose.yml points it at the volume instead.
 #
@@ -38,7 +38,7 @@ print('marts tables:', [r[0] for r in c.execute(\"select table_name from duckdb_
 
 
 FROM warehouse AS refresher
-# Hourly refresh job (deploy/docker-compose.yml, service "refresher"): extract -> dbt build ->
+# Scheduled refresh job (deploy/docker-compose.yml, service "refresher"): extract -> dbt build ->
 # validate -> atomic swap into the shared volume at /data. The warehouse built above is the seed
 # copied in when the volume is empty, so the dashboard has data from the first start.
 RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin refresher \

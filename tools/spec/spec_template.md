@@ -391,7 +391,7 @@ A small web page for one trusted viewer, built on the marts from step 6 of Secti
 | Targets exist per rep and fiscal year, so target figures ignore the region, channel and course filters, and the page says so. | Otherwise % of target would compare filtered actuals with an unfiltered target. |
 | Fiscal year runs October–September, named by its end year (`dim_date`); the month chart always shows all 12 fiscal months, zero-filled. | Matches the `fiscal_year_naming = end` setting. |
 | Charts use one colour pair that passes contrast and colour-blind checks in both light and dark themes (`#3987e5` actual, `#d95926` target), with a legend, tooltips and a table view. | Streamlit's theme detection lags, so per-theme colours flicker. |
-| Hosted, the warehouse is rebuilt every hour into a **staging file**, checked (all marts present, `fact_sales` not empty), then swapped in with an atomic rename (`scripts/refresh_warehouse.py`). A failed refresh leaves the previous file live, and the page says when the last refresh failed. | Readers never see a half-built file, and bad source data never replaces good data. |
+| Hosted, the warehouse is rebuilt every 15 minutes into a **staging file**, checked (all marts present, `fact_sales` not empty), then swapped in with an atomic rename (`scripts/refresh_warehouse.py`). A failed refresh leaves the previous file live, and the page says when the last refresh failed. | Readers never see a half-built file, and bad source data never replaces good data. |
 
 ### 11.2 Files
 
@@ -423,7 +423,7 @@ dashboard = [
 
 The tests build their own small warehouse, so they need no dbt run. Without Streamlit installed they skip themselves.
 
-The hourly refresh job (hosted copy, Section 11.3) and its tests. The tests replace the extract and dbt steps with tiny fake commands:
+The scheduled refresh job (hosted copy, Section 11.3) and its tests. The tests replace the extract and dbt steps with tiny fake commands:
 
 <<PFILE:scripts/refresh_warehouse.py:python>>
 
@@ -442,10 +442,10 @@ The PostgreSQL extract (for real data). It attaches the source **read-only** thr
 ```text
 browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel container ─► dashboard:8501
                                                                                      │ reads (read-only)
-refresher (every hour: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse`
+refresher (every 15 min: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse`
 ```
 
-The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step reads PostgreSQL (`REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py`). Until a real database is connected, that is **`demo-postgres`**: a mock training-company ERP, loaded once when its volume is created. It holds about 50,000 order lines in 26,652 orders, from 3 January 2022 to 30 November 2026, with 500 customers, 8 reps and 10 courses. Reps join and leave and courses launch and retire over time; the generator only uses reps employed and courses on sale on each order's date. The **`demo-feeder`** service calls `sales.add_demo_orders()` at :55 every hour (Bangkok time), adding 2–5 orders, so each refresh on the hour shows new data. The database is reachable only on the server's `127.0.0.1:55432`, for psql or DBeaver over an SSH tunnel.
+The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes every 15 minutes, at :00, :15, :30 and :45 Bangkok time (`REFRESH_EVERY_MIN`). The extract step reads PostgreSQL (`REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py`). Until a real database is connected, that is **`demo-postgres`**: a mock training-company ERP, loaded once when its volume is created. It holds about 50,000 order lines in 26,652 orders, from 3 January 2022 to 30 November 2026, with 500 customers, 8 reps and 10 courses. Reps join and leave and courses launch and retire over time; the generator only uses reps employed and courses on sale on each order's date. The **`demo-feeder`** service calls `sales.add_demo_orders()` 5 minutes before each refresh (:10, :25, :40 and :55), adding 1–2 orders, so every refresh shows new data. Its `FEED_*` settings control the timing and the number of orders. The database is reachable only on the server's `127.0.0.1:55432`, for psql or DBeaver over an SSH tunnel.
 
 - **Secrets:** on first deploy, `deploy.sh` creates `deploy/demo-postgres.env` (superuser and reader passwords) and `deploy/source.env` (the refresher's read-only login), both mode 600. They are never copied, overwritten or committed, and never printed.
 - **Healthy:** the database counts as healthy only once its init finished (the reader login is created last). If init fails, delete the `demo-pgdata` volume and deploy again.
@@ -488,7 +488,7 @@ The hostname, server and tunnel ID below are this deployment's values (`agentic-
 **Checks after deploy:**
 - On the server: `docker compose ps` shows the refresher and the dashboard as `healthy`; `docker compose logs refresher` shows `refreshed /data/warehouse.duckdb`; `curl -s 127.0.0.1:8502/_stcore/health` prints `ok`; `docker compose logs tunnel` shows 4 *Registered tunnel connection* lines.
 - Without a login, `curl -sI https://<hostname>/_stcore/health` returns `302` to `<team>.cloudflareaccess.com`, never `ok`.
-- After logging in, the page shows the Section 10 step 8 figures and, under the title, *Data refreshed HH:MM Bangkok time (hourly).*
+- After logging in, the page shows the Section 10 step 8 figures and, under the title, *Data refreshed HH:MM Bangkok time (every 15 min).*
 
 ---
 

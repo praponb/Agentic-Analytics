@@ -1,7 +1,7 @@
 name: agentic-dashboard
 
 # Sales dashboard at https://agentic-dashboard.praponb.com
-#   refresher: rebuilds the warehouse every hour (extract -> dbt build -> validate -> atomic swap)
+#   refresher: rebuilds the warehouse every 15 min (extract -> dbt build -> validate -> atomic swap)
 #              into the `warehouse` volume; a failed run keeps the previous data live.
 #   dashboard: Streamlit, reads /data/warehouse.duckdb from that volume (read-only)
 #   tunnel:    dedicated Cloudflare Tunnel -> http://dashboard:8501 (no inbound ports needed)
@@ -23,7 +23,7 @@ services:
         required: false
     environment:
       REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py   # maps via scripts/postgres_mapping.sql
-      REFRESH_EVERY_MIN: "60"     # on the hour
+      REFRESH_EVERY_MIN: "15"     # at :00, :15, :30 and :45 (Bangkok time)
       REFRESH_STALE_HOURS: "3"    # healthcheck turns unhealthy after 3 h without a success
     volumes:
       - warehouse:/data
@@ -66,18 +66,20 @@ services:
     restart: unless-stopped
 
   demo-feeder:
-    # Demo only: adds 2-5 new orders at :55 every hour (sales.add_demo_orders), so each refresh on
-    # the hour shows fresh data. Remove together with demo-postgres.
+    # Demo only: adds 1-2 new orders 5 minutes before each refresh (:10, :25, :40, :55) via
+    # sales.add_demo_orders, so every refresh shows fresh data. Remove together with demo-postgres.
     image: postgres:17.12-alpine
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
         export PGPASSWORD="$$POSTGRES_PASSWORD"
-        echo "$$(date -Iseconds) demo feeder started: 2-5 orders at :55 every hour"
+        period=$$((FEED_EVERY_MIN * 60)); offset=$$((FEED_OFFSET_MIN * 60))
+        echo "$$(date -Iseconds) demo feeder started: $$FEED_MIN_ORDERS-$$FEED_MAX_ORDERS orders every $$FEED_EVERY_MIN min, $$FEED_OFFSET_MIN min into each period"
         while true; do
-          wait=$$(( (3300 - $$(date +%s) % 3600 + 3600) % 3600 )); [ "$$wait" -eq 0 ] && wait=3600
+          wait=$$(( (offset - $$(date +%s) % period + period) % period )); [ "$$wait" -eq 0 ] && wait=$$period
           sleep "$$wait"
-          echo "$$(date -Iseconds) $$(psql -v ON_ERROR_STOP=1 -tAc 'SELECT sales.add_demo_orders()' 2>&1)"
+          sql="SELECT sales.add_demo_orders($$FEED_MIN_ORDERS + floor(random() * ($$FEED_MAX_ORDERS - $$FEED_MIN_ORDERS + 1))::int, interval '$$FEED_EVERY_MIN minutes')"
+          echo "$$(date -Iseconds) $$(psql -v ON_ERROR_STOP=1 -tAc "$$sql" 2>&1)"
         done
     env_file:
       - path: demo-postgres.env   # uses POSTGRES_PASSWORD; never printed
@@ -86,6 +88,10 @@ services:
       PGUSER: postgres
       PGDATABASE: sales_demo
       TZ: Asia/Bangkok
+      FEED_EVERY_MIN: "15"        # same as the refresher's REFRESH_EVERY_MIN
+      FEED_OFFSET_MIN: "10"       # :10, :25, :40, :55 = 5 minutes before each refresh
+      FEED_MIN_ORDERS: "1"
+      FEED_MAX_ORDERS: "2"
     user: "70:70"                 # the image's unprivileged postgres user
     read_only: true
     cap_drop: [ALL]

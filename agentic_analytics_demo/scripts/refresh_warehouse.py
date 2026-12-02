@@ -18,7 +18,8 @@ Environment (all optional):
     REFRESH_DBT_CMD      default "dbt build --profiles-dir ."
     REFRESH_SEED         a warehouse file to copy in when the data dir has none yet, so the
                          dashboard has data before the first refresh finishes
-    REFRESH_EVERY_MIN    minutes between refreshes, aligned to the clock (default 60 = on the hour)
+    REFRESH_EVERY_MIN    minutes between refreshes, aligned to the clock (default 60 = on the hour;
+                         the hosted copy uses 15 = :00, :15, :30, :45)
     REFRESH_STALE_HOURS  --healthcheck fails after this long without a success (default 3)
 """
 
@@ -191,7 +192,7 @@ def seconds_until_next(every_min: int, now: float | None = None) -> float:
 
 def loop(directory: Path, every_min: int) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    write_status(directory, started_at=_iso(_now()))
+    write_status(directory, started_at=_iso(_now()), every_min=every_min)
     seed(directory)
     while True:
         try:

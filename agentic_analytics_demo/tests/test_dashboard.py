@@ -133,6 +133,7 @@ def test_refresh_note():
     assert data.refresh_note(None, now) is None
     ok = {"ok": True, "last_attempt": "2026-12-02T07:00:00Z", "last_success": "2026-12-02T07:00:05Z"}
     assert data.refresh_note(ok, now) == ("ok", "Data refreshed 14:00 Bangkok time (hourly).")
+    assert data.refresh_note(ok | {"every_min": 15}, now) == ("ok", "Data refreshed 14:00 Bangkok time (every 15 min).")
     failed = ok | {"ok": False, "last_attempt": "2026-12-02T07:00:00Z", "last_success": "2026-12-02T06:00:05Z"}
     assert data.refresh_note(failed, now) == ("warn", "The last refresh at 14:00 failed; showing data from 13:00 Bangkok time.")
     stale = ok | {"last_success": "2026-12-01T03:00:00Z"}

@@ -3218,7 +3218,7 @@ A small web page for one trusted viewer, built on the marts from step 6 of Secti
 | Targets exist per rep and fiscal year, so target figures ignore the region, channel and course filters, and the page says so. | Otherwise % of target would compare filtered actuals with an unfiltered target. |
 | Fiscal year runs October–September, named by its end year (`dim_date`); the month chart always shows all 12 fiscal months, zero-filled. | Matches the `fiscal_year_naming = end` setting. |
 | Charts use one colour pair that passes contrast and colour-blind checks in both light and dark themes (`#3987e5` actual, `#d95926` target), with a legend, tooltips and a table view. | Streamlit's theme detection lags, so per-theme colours flicker. |
-| Hosted, the warehouse is rebuilt every hour into a **staging file**, checked (all marts present, `fact_sales` not empty), then swapped in with an atomic rename (`scripts/refresh_warehouse.py`). A failed refresh leaves the previous file live, and the page says when the last refresh failed. | Readers never see a half-built file, and bad source data never replaces good data. |
+| Hosted, the warehouse is rebuilt every 15 minutes into a **staging file**, checked (all marts present, `fact_sales` not empty), then swapped in with an atomic rename (`scripts/refresh_warehouse.py`). A failed refresh leaves the previous file live, and the page says when the last refresh failed. | Readers never see a half-built file, and bad source data never replaces good data. |
 
 ### 11.2 Files
 
@@ -3320,7 +3320,9 @@ def refresh_note(status: dict | None, now: datetime, stale_hours: float = 2.0) -
         return "warn", f"The last refresh at {failed} failed; showing data from {shown}."
     if (now - when).total_seconds() > stale_hours * 3600:
         return "warn", f"Data last refreshed {shown}, which is over {stale_hours:g} h ago."
-    return "ok", f"Data refreshed {shown} (hourly)."
+    every = status.get("every_min") or 60
+    cadence = "hourly" if every == 60 else f"every {every:g} min"
+    return "ok", f"Data refreshed {shown} ({cadence})."
 
 
 def _query(sql: str, params: list | None = None) -> pd.DataFrame:
@@ -3827,6 +3829,7 @@ def test_refresh_note():
     assert data.refresh_note(None, now) is None
     ok = {"ok": True, "last_attempt": "2026-12-02T07:00:00Z", "last_success": "2026-12-02T07:00:05Z"}
     assert data.refresh_note(ok, now) == ("ok", "Data refreshed 14:00 Bangkok time (hourly).")
+    assert data.refresh_note(ok | {"every_min": 15}, now) == ("ok", "Data refreshed 14:00 Bangkok time (every 15 min).")
     failed = ok | {"ok": False, "last_attempt": "2026-12-02T07:00:00Z", "last_success": "2026-12-02T06:00:05Z"}
     assert data.refresh_note(failed, now) == ("warn", "The last refresh at 14:00 failed; showing data from 13:00 Bangkok time.")
     stale = ok | {"last_success": "2026-12-01T03:00:00Z"}
@@ -3871,7 +3874,7 @@ def test_app_reports_locked_warehouse(warehouse):
 
 The tests build their own small warehouse, so they need no dbt run. Without Streamlit installed they skip themselves.
 
-The hourly refresh job (hosted copy, Section 11.3) and its tests. The tests replace the extract and dbt steps with tiny fake commands:
+The scheduled refresh job (hosted copy, Section 11.3) and its tests. The tests replace the extract and dbt steps with tiny fake commands:
 
 **`scripts/refresh_warehouse.py`**
 
@@ -3896,7 +3899,8 @@ Environment (all optional):
     REFRESH_DBT_CMD      default "dbt build --profiles-dir ."
     REFRESH_SEED         a warehouse file to copy in when the data dir has none yet, so the
                          dashboard has data before the first refresh finishes
-    REFRESH_EVERY_MIN    minutes between refreshes, aligned to the clock (default 60 = on the hour)
+    REFRESH_EVERY_MIN    minutes between refreshes, aligned to the clock (default 60 = on the hour;
+                         the hosted copy uses 15 = :00, :15, :30, :45)
     REFRESH_STALE_HOURS  --healthcheck fails after this long without a success (default 3)
 """
 
@@ -4069,7 +4073,7 @@ def seconds_until_next(every_min: int, now: float | None = None) -> float:
 
 def loop(directory: Path, every_min: int) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    write_status(directory, started_at=_iso(_now()))
+    write_status(directory, started_at=_iso(_now()), every_min=every_min)
     seed(directory)
     while True:
         try:
@@ -4126,7 +4130,7 @@ if __name__ == "__main__":
 **`tests/test_refresh_warehouse.py`**
 
 ```python
-"""Tests for scripts/refresh_warehouse.py (the hosted dashboard's hourly refresh).
+"""Tests for scripts/refresh_warehouse.py (the hosted dashboard's scheduled refresh).
 
 The extract and dbt steps are replaced by tiny fake commands, so these tests need no dbt build.
 """
@@ -4608,10 +4612,10 @@ def test_real_mapping_on_demo_erp_shape(tmp_path, monkeypatch):
 ```text
 browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel container ─► dashboard:8501
                                                                                      │ reads (read-only)
-refresher (every hour: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse`
+refresher (every 15 min: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse`
 ```
 
-The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step reads PostgreSQL (`REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py`). Until a real database is connected, that is **`demo-postgres`**: a mock training-company ERP, loaded once when its volume is created. It holds about 50,000 order lines in 26,652 orders, from 3 January 2022 to 30 November 2026, with 500 customers, 8 reps and 10 courses. Reps join and leave and courses launch and retire over time; the generator only uses reps employed and courses on sale on each order's date. The **`demo-feeder`** service calls `sales.add_demo_orders()` at :55 every hour (Bangkok time), adding 2–5 orders, so each refresh on the hour shows new data. The database is reachable only on the server's `127.0.0.1:55432`, for psql or DBeaver over an SSH tunnel.
+The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes every 15 minutes, at :00, :15, :30 and :45 Bangkok time (`REFRESH_EVERY_MIN`). The extract step reads PostgreSQL (`REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py`). Until a real database is connected, that is **`demo-postgres`**: a mock training-company ERP, loaded once when its volume is created. It holds about 50,000 order lines in 26,652 orders, from 3 January 2022 to 30 November 2026, with 500 customers, 8 reps and 10 courses. Reps join and leave and courses launch and retire over time; the generator only uses reps employed and courses on sale on each order's date. The **`demo-feeder`** service calls `sales.add_demo_orders()` 5 minutes before each refresh (:10, :25, :40 and :55), adding 1–2 orders, so every refresh shows new data. Its `FEED_*` settings control the timing and the number of orders. The database is reachable only on the server's `127.0.0.1:55432`, for psql or DBeaver over an SSH tunnel.
 
 - **Secrets:** on first deploy, `deploy.sh` creates `deploy/demo-postgres.env` (superuser and reader passwords) and `deploy/source.env` (the refresher's read-only login), both mode 600. They are never copied, overwritten or committed, and never printed.
 - **Healthy:** the database counts as healthy only once its init finished (the reader login is created last). If init fails, delete the `demo-pgdata` volume and deploy again.
@@ -4700,8 +4704,8 @@ CREATE INDEX ON sales.orders (rep_code);
 **`deploy/demo-postgres/02_functions.sql`**
 
 ```sql
--- Order generator shared by the initial load (03_data.sql) and the hourly demo feeder
--- (service `demo-feeder`, which calls sales.add_demo_orders() at :55 every hour).
+-- Order generator shared by the initial load (03_data.sql) and the demo feeder
+-- (service `demo-feeder`, which calls sales.add_demo_orders() 5 minutes before each refresh).
 -- CREATE OR REPLACE, so it can also be re-applied to an existing database:
 --   docker compose exec -T demo-postgres psql -U postgres -d sales_demo < demo-postgres/02_functions.sql
 
@@ -4847,19 +4851,24 @@ BEGIN
     RETURN (SELECT count(*) FROM sales.rep_targets);
 END $$;
 
--- Demo feeder: 2-5 new orders (3% cancelled) timed within the last 50 minutes. Returns a log line.
-CREATE OR REPLACE FUNCTION sales.add_demo_orders(p_orders int DEFAULT NULL)
+-- Demo feeder: p_orders new orders (default 2-5; 3% cancelled) timed within the last p_window.
+-- Returns a log line.
+DROP FUNCTION IF EXISTS sales.add_demo_orders(int);  -- older one-argument version
+CREATE OR REPLACE FUNCTION sales.add_demo_orders(p_orders int DEFAULT NULL, p_window interval DEFAULT interval '50 minutes')
 RETURNS text LANGUAGE plpgsql AS $$
 DECLARE
     k     int := coalesce(p_orders, 2 + floor(random() * 4)::int);
     added int := 0;
 BEGIN
     FOR j IN 1..k LOOP
-        added := added + sales.add_random_order(now() - random() * interval '50 minutes', 3,
+        added := added + sales.add_random_order(now() - random() * p_window, 3,
                                                 CASE WHEN random() < 0.03 THEN 'cancelled' ELSE 'confirmed' END);
     END LOOP;
     RETURN format('added %s orders (%s lines); total %s lines', k, added, (SELECT count(*) FROM sales.order_lines));
 END $$;
+
+-- Only the superuser (the feeder) may run these; new functions are executable by PUBLIC by default.
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA sales FROM PUBLIC;
 ```
 
 **`deploy/demo-postgres/03_data.sql`**
@@ -4954,7 +4963,7 @@ The hostname, server and tunnel ID below are this deployment's values (`agentic-
 # Stage "warehouse" builds the data: it generates the mock data lake and runs `dbt build` on
 # the committed models, so the image build FAILS if any dbt test fails. dbt stays in this stage.
 # Stage "deps" installs only the `dashboard` dependency group (Streamlit + DuckDB, no dbt/MCP).
-# Stage "refresher" rebuilds the warehouse every hour into a shared volume (hosted copy).
+# Stage "refresher" rebuilds the warehouse on a schedule (hosted: every 15 min) into a shared volume.
 # Stage "runtime" (the default target) runs Streamlit as a non-root user. On its own it reads the
 # warehouse.duckdb built into the image; deploy/docker-compose.yml points it at the volume instead.
 #
@@ -4989,7 +4998,7 @@ print('marts tables:', [r[0] for r in c.execute(\"select table_name from duckdb_
 
 
 FROM warehouse AS refresher
-# Hourly refresh job (deploy/docker-compose.yml, service "refresher"): extract -> dbt build ->
+# Scheduled refresh job (deploy/docker-compose.yml, service "refresher"): extract -> dbt build ->
 # validate -> atomic swap into the shared volume at /data. The warehouse built above is the seed
 # copied in when the volume is empty, so the dashboard has data from the first start.
 RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin refresher \
@@ -5074,7 +5083,7 @@ tests/
 name: agentic-dashboard
 
 # Sales dashboard at https://agentic-dashboard.praponb.com
-#   refresher: rebuilds the warehouse every hour (extract -> dbt build -> validate -> atomic swap)
+#   refresher: rebuilds the warehouse every 15 min (extract -> dbt build -> validate -> atomic swap)
 #              into the `warehouse` volume; a failed run keeps the previous data live.
 #   dashboard: Streamlit, reads /data/warehouse.duckdb from that volume (read-only)
 #   tunnel:    dedicated Cloudflare Tunnel -> http://dashboard:8501 (no inbound ports needed)
@@ -5096,7 +5105,7 @@ services:
         required: false
     environment:
       REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py   # maps via scripts/postgres_mapping.sql
-      REFRESH_EVERY_MIN: "60"     # on the hour
+      REFRESH_EVERY_MIN: "15"     # at :00, :15, :30 and :45 (Bangkok time)
       REFRESH_STALE_HOURS: "3"    # healthcheck turns unhealthy after 3 h without a success
     volumes:
       - warehouse:/data
@@ -5139,18 +5148,20 @@ services:
     restart: unless-stopped
 
   demo-feeder:
-    # Demo only: adds 2-5 new orders at :55 every hour (sales.add_demo_orders), so each refresh on
-    # the hour shows fresh data. Remove together with demo-postgres.
+    # Demo only: adds 1-2 new orders 5 minutes before each refresh (:10, :25, :40, :55) via
+    # sales.add_demo_orders, so every refresh shows fresh data. Remove together with demo-postgres.
     image: postgres:17.12-alpine
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
         export PGPASSWORD="$$POSTGRES_PASSWORD"
-        echo "$$(date -Iseconds) demo feeder started: 2-5 orders at :55 every hour"
+        period=$$((FEED_EVERY_MIN * 60)); offset=$$((FEED_OFFSET_MIN * 60))
+        echo "$$(date -Iseconds) demo feeder started: $$FEED_MIN_ORDERS-$$FEED_MAX_ORDERS orders every $$FEED_EVERY_MIN min, $$FEED_OFFSET_MIN min into each period"
         while true; do
-          wait=$$(( (3300 - $$(date +%s) % 3600 + 3600) % 3600 )); [ "$$wait" -eq 0 ] && wait=3600
+          wait=$$(( (offset - $$(date +%s) % period + period) % period )); [ "$$wait" -eq 0 ] && wait=$$period
           sleep "$$wait"
-          echo "$$(date -Iseconds) $$(psql -v ON_ERROR_STOP=1 -tAc 'SELECT sales.add_demo_orders()' 2>&1)"
+          sql="SELECT sales.add_demo_orders($$FEED_MIN_ORDERS + floor(random() * ($$FEED_MAX_ORDERS - $$FEED_MIN_ORDERS + 1))::int, interval '$$FEED_EVERY_MIN minutes')"
+          echo "$$(date -Iseconds) $$(psql -v ON_ERROR_STOP=1 -tAc "$$sql" 2>&1)"
         done
     env_file:
       - path: demo-postgres.env   # uses POSTGRES_PASSWORD; never printed
@@ -5159,6 +5170,10 @@ services:
       PGUSER: postgres
       PGDATABASE: sales_demo
       TZ: Asia/Bangkok
+      FEED_EVERY_MIN: "15"        # same as the refresher's REFRESH_EVERY_MIN
+      FEED_OFFSET_MIN: "10"       # :10, :25, :40, :55 = 5 minutes before each refresh
+      FEED_MIN_ORDERS: "1"
+      FEED_MAX_ORDERS: "2"
     user: "70:70"                 # the image's unprivileged postgres user
     read_only: true
     cap_drop: [ALL]
@@ -5243,7 +5258,7 @@ ingress:
 # deploy/source.env (Postgres login for the refresher) and deploy/demo-postgres.env exist only on the
 # server and are never copied or deleted. If missing, they are created for the demo database.
 # The image build runs `dbt build`, so a failing dbt test stops the deploy. The data lives in the
-# `warehouse` volume and survives deploys; the refresher container rebuilds it every hour.
+# `warehouse` volume and survives deploys; the refresher container rebuilds it every 15 minutes.
 set -euo pipefail
 
 HOST="${DEPLOY_HOST:-prapon@192.168.1.49}"
@@ -5298,7 +5313,7 @@ ssh "$HOST" "cd $REMOTE_DIR/deploy \
 **Checks after deploy:**
 - On the server: `docker compose ps` shows the refresher and the dashboard as `healthy`; `docker compose logs refresher` shows `refreshed /data/warehouse.duckdb`; `curl -s 127.0.0.1:8502/_stcore/health` prints `ok`; `docker compose logs tunnel` shows 4 *Registered tunnel connection* lines.
 - Without a login, `curl -sI https://<hostname>/_stcore/health` returns `302` to `<team>.cloudflareaccess.com`, never `ok`.
-- After logging in, the page shows the Section 10 step 8 figures and, under the title, *Data refreshed HH:MM Bangkok time (hourly).*
+- After logging in, the page shows the Section 10 step 8 figures and, under the title, *Data refreshed HH:MM Bangkok time (every 15 min).*
 
 ---
 

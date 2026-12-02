@@ -9,7 +9,7 @@
 # deploy/source.env (Postgres login for the refresher) and deploy/demo-postgres.env exist only on the
 # server and are never copied or deleted. If missing, they are created for the demo database.
 # The image build runs `dbt build`, so a failing dbt test stops the deploy. The data lives in the
-# `warehouse` volume and survives deploys; the refresher container rebuilds it every hour.
+# `warehouse` volume and survives deploys; the refresher container rebuilds it every 15 minutes.
 set -euo pipefail
 
 HOST="${DEPLOY_HOST:-prapon@192.168.1.49}"

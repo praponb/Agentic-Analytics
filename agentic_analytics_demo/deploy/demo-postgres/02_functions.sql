@@ -1,5 +1,5 @@
--- Order generator shared by the initial load (03_data.sql) and the hourly demo feeder
--- (service `demo-feeder`, which calls sales.add_demo_orders() at :55 every hour).
+-- Order generator shared by the initial load (03_data.sql) and the demo feeder
+-- (service `demo-feeder`, which calls sales.add_demo_orders() 5 minutes before each refresh).
 -- CREATE OR REPLACE, so it can also be re-applied to an existing database:
 --   docker compose exec -T demo-postgres psql -U postgres -d sales_demo < demo-postgres/02_functions.sql
 
@@ -145,16 +145,21 @@ BEGIN
     RETURN (SELECT count(*) FROM sales.rep_targets);
 END $$;
 
--- Demo feeder: 2-5 new orders (3% cancelled) timed within the last 50 minutes. Returns a log line.
-CREATE OR REPLACE FUNCTION sales.add_demo_orders(p_orders int DEFAULT NULL)
+-- Demo feeder: p_orders new orders (default 2-5; 3% cancelled) timed within the last p_window.
+-- Returns a log line.
+DROP FUNCTION IF EXISTS sales.add_demo_orders(int);  -- older one-argument version
+CREATE OR REPLACE FUNCTION sales.add_demo_orders(p_orders int DEFAULT NULL, p_window interval DEFAULT interval '50 minutes')
 RETURNS text LANGUAGE plpgsql AS $$
 DECLARE
     k     int := coalesce(p_orders, 2 + floor(random() * 4)::int);
     added int := 0;
 BEGIN
     FOR j IN 1..k LOOP
-        added := added + sales.add_random_order(now() - random() * interval '50 minutes', 3,
+        added := added + sales.add_random_order(now() - random() * p_window, 3,
                                                 CASE WHEN random() < 0.03 THEN 'cancelled' ELSE 'confirmed' END);
     END LOOP;
     RETURN format('added %s orders (%s lines); total %s lines', k, added, (SELECT count(*) FROM sales.order_lines));
 END $$;
+
+-- Only the superuser (the feeder) may run these; new functions are executable by PUBLIC by default.
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA sales FROM PUBLIC;

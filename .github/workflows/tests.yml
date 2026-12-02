@@ -142,7 +142,7 @@ jobs:
           docker ps -a --filter name=dash --format '{{.Names}}: {{.Status}}'
           test "$(curl -s http://127.0.0.1:8502/_stcore/health)" = ok
 
-      - name: Refresher image (hourly refresh) runs one real refresh
+      - name: Refresher image (scheduled refresh) runs one real refresh
         run: |
           docker build -f Dockerfile.dashboard --target refresher -t agentic-dashboard-refresher:ci .
           docker run -d --name refresher --read-only --tmpfs /tmp --cap-drop ALL \
