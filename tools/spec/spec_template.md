@@ -426,6 +426,8 @@ The PostgreSQL extract (for real data). It attaches the source **read-only** thr
 
 <<PFILE:scripts/extract_postgres.py:python>>
 
+<<PFILE:scripts/postgres_mapping.sql:sql>>
+
 <<PFILE:tests/test_extract_postgres.py:python>>
 
 ### 11.3 Hosting (Docker + Cloudflare Tunnel + Cloudflare Access)
@@ -436,12 +438,22 @@ browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel 
 refresher (every hour: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse`
 ```
 
-The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step is the mock generator for now. To switch to PostgreSQL:
-1. On the server, create `deploy/source.env` with mode 600 and a read-only user: `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`. `deploy.sh` never copies or deletes this file, and git ignores it.
-2. Run `docker compose exec refresher python scripts/extract_postgres.py --inspect`, then write `scripts/postgres_mapping.sql`.
-3. Set `REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py` on the refresher, then deploy.
+The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step reads PostgreSQL (`REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py`). Until a real database is connected, that is **`demo-postgres`**: a mock training-company ERP with 10,000 order lines (1 January 2025 to 30 November 2026), loaded once when its volume is created. It is reachable only on the server's `127.0.0.1:55432`, for psql or DBeaver over an SSH tunnel.
 
-`dim_date` covers 2025–2027; widen it if the source has older or later sales.
+- **Secrets:** on first deploy, `deploy.sh` creates `deploy/demo-postgres.env` (superuser and reader passwords) and `deploy/source.env` (the refresher's read-only login), both mode 600. They are never copied, overwritten or committed, and never printed.
+- **Healthy:** the database counts as healthy only once its init finished (the reader login is created last). If init fails, delete the `demo-pgdata` volume and deploy again.
+- **Real database:**
+  1. Put its read-only login into `deploy/source.env` on the server.
+  2. Run `docker compose exec refresher python scripts/extract_postgres.py --inspect`.
+  3. Adapt `scripts/postgres_mapping.sql`.
+  4. Remove the `demo-postgres` service and the refresher's `depends_on`, then deploy.
+- **Date range:** `dim_date` covers 2025–2027. Widen it if the source has older or later sales.
+
+<<PFILE:deploy/demo-postgres/01_schema.sql:sql>>
+
+<<PFILE:deploy/demo-postgres/02_data.sql:sql>>
+
+<<PFILE:deploy/demo-postgres/03_reader.sh:bash>>
 
 The hostname, server and tunnel ID below are this deployment's values (`agentic-dashboard.praponb.com`, `prapon@192.168.1.49`); replace them for your own. Order matters: **create the Access application before the DNS record**, so the hostname is never reachable without a login.
 
@@ -452,7 +464,7 @@ The hostname, server and tunnel ID below are this deployment's values (`agentic-
    cloudflared tunnel --config deploy/cloudflared/config.yml route dns <id> <hostname>
    ```
    Put the ID into `deploy/cloudflared/config.yml`. Keep the credentials file out of git. Always pass `--config` and the ID: if `~/.cloudflared/config.yml` names another tunnel, `route dns <name> <host>` routes to *that* tunnel.
-3. **Deploy:** `deploy/deploy.sh` copies the project to the server (no venv, data or secrets), sends the credentials file with mode 600, builds the images and starts the three containers. Re-run it to update. To refresh outside the schedule: `docker compose exec refresher python scripts/refresh_warehouse.py --once`.
+3. **Deploy:** `deploy/deploy.sh` copies the project to the server (no venv, data or secrets), sends the credentials file with mode 600, builds the images and starts the four containers (`demo-postgres`, `refresher`, `dashboard`, `tunnel`). Re-run it to update. To refresh outside the schedule: `docker compose exec refresher python scripts/refresh_warehouse.py --once`.
 
 <<PFILE:Dockerfile.dashboard:dockerfile>>
 
@@ -485,4 +497,4 @@ The hostname, server and tunnel ID below are this deployment's values (`agentic-
 - **Direct Postgres access bypasses RLS:** Postgres is published on `127.0.0.1:5432` for the publish script. Anyone using that port reads all rows.
 - **Enterprise stack tested on one machine:** Docker 29.9.3 on macOS (arm64). Re-run `check_enterprise_stack.py` after upgrading image tags.
 - **Dashboard has no RLS:** the Section 11 page shows every row to whoever can open it. Its only protection when hosted is the Cloudflare Access login.
-- **Hosted dashboard still uses mock data:** the hourly refresh, its volume and the PostgreSQL extract are in place. Switching over needs the server's `deploy/source.env` and a deployment-specific `scripts/postgres_mapping.sql` (Section 11.3).
+- **Hosted dashboard reads a demo database:** the PostgreSQL source is `demo-postgres` (mock ERP data). A real database needs its login in `deploy/source.env` and an adapted `scripts/postgres_mapping.sql` (Section 11.3).

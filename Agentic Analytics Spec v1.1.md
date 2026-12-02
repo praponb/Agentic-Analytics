@@ -4409,12 +4409,49 @@ if __name__ == "__main__":
     sys.exit(main())
 ```
 
+**`scripts/postgres_mapping.sql`**
+
+```sql
+-- Maps the PostgreSQL source (attached read-only as `src`) onto the dashboard's two inputs.
+-- Run in DuckDB by scripts/extract_postgres.py; it must create the views `sales` and `targets`.
+-- Written for the demo ERP in deploy/demo-postgres/. Adjust this file for a different source.
+
+-- One row per order line; cancelled orders are left out.
+-- Discounts are folded into unit_price, because the marts model amount = quantity x unit_price.
+CREATE VIEW sales AS
+SELECT
+    o.order_number || '-' || l.line_no                                        AS "Order ID",
+    CAST(timezone('Asia/Bangkok', o.ordered_at) AS DATE)                       AS sale_date,
+    r.rep_code                                                                 AS rep_id,
+    r.first_name                                                               AS rep_name,
+    g.region_name                                                              AS region,      -- the customer's region
+    c.title                                                                    AS course_name,
+    CASE o.channel WHEN 'PUBLIC' THEN 'Public' WHEN 'INHOUSE' THEN 'In-house' WHEN 'HYBRID' THEN 'Hybrid' END
+                                                                               AS channel_type,
+    l.seats                                                                    AS quantity,
+    CAST(round(l.unit_price * (1 - l.discount_pct / 100), 2) AS DECIMAL(12, 2)) AS unit_price,
+    CAST(l.seats * round(l.unit_price * (1 - l.discount_pct / 100), 2) AS DECIMAL(14, 2)) AS amount
+FROM src.sales.order_lines l
+JOIN src.sales.orders      o USING (order_id)
+JOIN src.sales.sales_reps  r ON r.rep_code = o.rep_code
+JOIN src.sales.customers   k ON k.customer_id = o.customer_id
+JOIN src.sales.regions     g ON g.region_id = k.region_id
+JOIN src.sales.courses     c ON c.course_code = l.course_code
+WHERE o.status <> 'cancelled';
+
+CREATE VIEW targets AS
+SELECT t.rep_code AS rep_id, r.first_name AS rep_name, CAST(t.fiscal_year AS INTEGER) AS fiscal_year,
+       CAST(t.target_thb AS DOUBLE) AS annual_target
+FROM src.sales.rep_targets t
+JOIN src.sales.sales_reps r USING (rep_code);
+```
+
 **`tests/test_extract_postgres.py`**
 
 ```python
 """Tests for scripts/extract_postgres.py. A DuckDB file stands in for Postgres (EXTRACT_SOURCE_ATTACH),
-so no database server is needed. The real mapping (scripts/postgres_mapping.sql) gets its own test
-once it exists."""
+so no database server is needed. The last test runs the real mapping (scripts/postgres_mapping.sql)
+on a DuckDB copy of the demo ERP tables (deploy/demo-postgres/)."""
 
 import sys
 from pathlib import Path
@@ -4513,6 +4550,43 @@ def test_unreachable_source_reports_without_password(monkeypatch):
     with pytest.raises(ep.ExtractError, match="could not attach the source") as info:
         ep.connect()
     assert "s3cret-pw" not in str(info.value)
+
+
+def test_real_mapping_on_demo_erp_shape(tmp_path, monkeypatch):
+    """scripts/postgres_mapping.sql against the deploy/demo-postgres tables (same columns, in DuckDB):
+    cancelled orders dropped, discount folded into unit_price, Bangkok date, customer's region."""
+    db = tmp_path / "erp.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("SET TimeZone = 'UTC'")
+        con.execute("CREATE SCHEMA sales")
+        con.execute("CREATE TABLE sales.regions AS SELECT * FROM (VALUES (1, 'Bangkok'), (4, 'North')) t(region_id, region_name)")
+        con.execute("""CREATE TABLE sales.sales_reps AS SELECT * FROM (VALUES
+            ('REP01', 'Boonsom', 'Rattanakul', 1), ('REP03', 'Somchai', 'Jaidee', 4)) t(rep_code, first_name, last_name, home_region_id)""")
+        con.execute("CREATE TABLE sales.courses AS SELECT * FROM (VALUES ('PBI-101', 'Power BI Essentials')) t(course_code, title)")
+        con.execute("CREATE TABLE sales.customers AS SELECT * FROM (VALUES (7, 'Lanna Foods PCL', 4)) t(customer_id, company_name, region_id)")
+        con.execute("""CREATE TABLE sales.orders AS SELECT * FROM (VALUES
+            (1, 'SO-2610-00001', 7, 'REP01', 'PUBLIC', 'invoiced', TIMESTAMPTZ '2026-09-30 18:00:00+00'),
+            (2, 'SO-2610-00002', 7, 'REP03', 'INHOUSE', 'cancelled', TIMESTAMPTZ '2026-10-02 03:00:00+00')
+        ) t(order_id, order_number, customer_id, rep_code, channel, status, ordered_at)""")
+        con.execute("""CREATE TABLE sales.order_lines AS SELECT * FROM (VALUES
+            (1, 1, 'PBI-101', 3, 6830.00::DECIMAL(10,2), 10.0::DECIMAL(4,1)),
+            (2, 1, 'PBI-101', 1, 55000.00::DECIMAL(10,2), 0.0::DECIMAL(4,1))
+        ) t(order_id, line_no, course_code, seats, unit_price, discount_pct)""")
+        con.execute("""CREATE TABLE sales.rep_targets AS SELECT * FROM (VALUES
+            ('REP01', 2027, 1500000.00::DECIMAL(14,2))) t(rep_code, fiscal_year, target_thb)""")
+    monkeypatch.setenv("EXTRACT_SOURCE_ATTACH", f"ATTACH '{db}' AS src (READ_ONLY)")
+    lake = tmp_path / "lake"
+    with ep.connect() as con:
+        assert ep.extract(con, ep.DEFAULT_MAPPING, lake) == {"sales": 1, "targets": 1}
+    with duckdb.connect() as con:
+        row = con.execute(f"SELECT * FROM read_parquet('{lake}/raw_sales_2026.parquet')").fetchone()
+        target = con.execute(f"SELECT * FROM read_csv_auto('{lake}/sales_targets.csv')").fetchone()
+    order_id, sale_date, rep_id, rep_name, region, course, channel, qty, unit_price, amount = row
+    assert (order_id, rep_id, rep_name, region, course, channel, qty) == (
+        "SO-2610-00001-1", "REP01", "Boonsom", "North", "Power BI Essentials", "Public", 3)
+    assert str(sale_date) == "2026-10-01"  # 18:00 UTC on 30 Sep = 01:00 on 1 Oct in Bangkok (FY2027)
+    assert float(unit_price) == 6147.0 and float(amount) == 18441.0  # 6,830 less 10%
+    assert target == ("REP01", "Boonsom", 2027, 1500000.0)
 ```
 
 ### 11.3 Hosting (Docker + Cloudflare Tunnel + Cloudflare Access)
@@ -4523,12 +4597,225 @@ browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel 
 refresher (every hour: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse`
 ```
 
-The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step is the mock generator for now. To switch to PostgreSQL:
-1. On the server, create `deploy/source.env` with mode 600 and a read-only user: `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`. `deploy.sh` never copies or deletes this file, and git ignores it.
-2. Run `docker compose exec refresher python scripts/extract_postgres.py --inspect`, then write `scripts/postgres_mapping.sql`.
-3. Set `REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py` on the refresher, then deploy.
+The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step reads PostgreSQL (`REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py`). Until a real database is connected, that is **`demo-postgres`**: a mock training-company ERP with 10,000 order lines (1 January 2025 to 30 November 2026), loaded once when its volume is created. It is reachable only on the server's `127.0.0.1:55432`, for psql or DBeaver over an SSH tunnel.
 
-`dim_date` covers 2025–2027; widen it if the source has older or later sales.
+- **Secrets:** on first deploy, `deploy.sh` creates `deploy/demo-postgres.env` (superuser and reader passwords) and `deploy/source.env` (the refresher's read-only login), both mode 600. They are never copied, overwritten or committed, and never printed.
+- **Healthy:** the database counts as healthy only once its init finished (the reader login is created last). If init fails, delete the `demo-pgdata` volume and deploy again.
+- **Real database:**
+  1. Put its read-only login into `deploy/source.env` on the server.
+  2. Run `docker compose exec refresher python scripts/extract_postgres.py --inspect`.
+  3. Adapt `scripts/postgres_mapping.sql`.
+  4. Remove the `demo-postgres` service and the refresher's `depends_on`, then deploy.
+- **Date range:** `dim_date` covers 2025–2027. Widen it if the source has older or later sales.
+
+**`deploy/demo-postgres/01_schema.sql`**
+
+```sql
+-- Demo source database for the hosted dashboard: a small training-company ERP.
+-- Runs once, when the demo-postgres volume is first created (docker-entrypoint-initdb.d).
+-- Shaped differently from the dashboard's input on purpose; scripts/postgres_mapping.sql maps it.
+
+CREATE SCHEMA sales;
+
+CREATE TABLE sales.regions (
+    region_id   smallint PRIMARY KEY,
+    region_name text NOT NULL UNIQUE
+);
+
+CREATE TABLE sales.sales_reps (
+    rep_code       text PRIMARY KEY,
+    first_name     text NOT NULL,
+    last_name      text NOT NULL,
+    email          text NOT NULL UNIQUE,
+    home_region_id smallint NOT NULL REFERENCES sales.regions,
+    hired_on       date NOT NULL,
+    is_active      boolean NOT NULL DEFAULT true
+);
+
+CREATE TABLE sales.courses (
+    course_code         text PRIMARY KEY,
+    title               text NOT NULL UNIQUE,
+    category            text NOT NULL,
+    list_price_per_seat numeric(10,2) NOT NULL,  -- public / hybrid classes, per seat
+    inhouse_price       numeric(10,2) NOT NULL   -- private class at the customer, per session
+);
+
+CREATE TABLE sales.customers (
+    customer_id  integer PRIMARY KEY,
+    company_name text NOT NULL UNIQUE,
+    segment      text NOT NULL CHECK (segment IN ('Enterprise', 'SME', 'Government', 'Education')),
+    region_id    smallint NOT NULL REFERENCES sales.regions,
+    created_at   timestamptz NOT NULL
+);
+
+CREATE TABLE sales.orders (
+    order_id     integer PRIMARY KEY,
+    order_number text NOT NULL UNIQUE,
+    customer_id  integer NOT NULL REFERENCES sales.customers,
+    rep_code     text NOT NULL REFERENCES sales.sales_reps,
+    channel      text NOT NULL CHECK (channel IN ('PUBLIC', 'INHOUSE', 'HYBRID')),
+    status       text NOT NULL CHECK (status IN ('confirmed', 'invoiced', 'cancelled')),
+    ordered_at   timestamptz NOT NULL
+);
+
+CREATE TABLE sales.order_lines (
+    order_id     integer NOT NULL REFERENCES sales.orders,
+    line_no      smallint NOT NULL,
+    course_code  text NOT NULL REFERENCES sales.courses,
+    seats        integer NOT NULL CHECK (seats > 0),
+    unit_price   numeric(10,2) NOT NULL,          -- before discount
+    discount_pct numeric(4,1) NOT NULL DEFAULT 0,
+    PRIMARY KEY (order_id, line_no)
+);
+
+-- Fiscal year runs October-September and is named by its END year (FY2026 = Oct 2025 - Sep 2026).
+CREATE TABLE sales.rep_targets (
+    rep_code    text NOT NULL REFERENCES sales.sales_reps,
+    fiscal_year smallint NOT NULL,
+    target_thb  numeric(14,2) NOT NULL,
+    PRIMARY KEY (rep_code, fiscal_year)
+);
+
+CREATE INDEX ON sales.orders (ordered_at);
+CREATE INDEX ON sales.orders (rep_code);
+```
+
+**`deploy/demo-postgres/02_data.sql`**
+
+```sql
+-- Mock data: exactly 10,000 order lines from 2025-01-01 to 2026-12-01 (Bangkok time).
+-- Deterministic (setseed), so every fresh volume gets the same data.
+-- Reps, regions, courses and channels match the dashboard's dbt accepted_values.
+
+SELECT setseed(0.20261202);
+
+INSERT INTO sales.regions VALUES
+    (1, 'Bangkok'), (2, 'Central'), (3, 'East'), (4, 'North'), (5, 'Northeast'), (6, 'South');
+
+INSERT INTO sales.sales_reps VALUES
+    ('REP01', 'Boonsom', 'Rattanakul', 'boonsom@example.com', 1, '2021-03-01', true),
+    ('REP02', 'Wipa',    'Srisuk',     'wipa@example.com',    2, '2022-06-15', true),
+    ('REP03', 'Somchai', 'Jaidee',     'somchai@example.com', 4, '2023-01-09', true),
+    ('REP04', 'Napa',    'Thongdee',   'napa@example.com',    6, '2024-08-01', true);
+
+INSERT INTO sales.courses VALUES
+    ('PBI-101', 'Power BI Essentials', 'Analytics',   6500, 55000),
+    ('PY-201',  'Python for Data',     'Programming', 7500, 60000),
+    ('FAB-301', 'Microsoft Fabric',    'Analytics',   9500, 72000),
+    ('XLS-110', 'Excel Advanced',      'Office',      4500, 45000),
+    ('AI-150',  'AI & Copilot',        'AI',          8900, 75000),
+    ('DM-120',  'Digital Marketing',   'Marketing',   5900, 50000);
+
+-- 300 customers: 10 prefixes x 10 industries x 3 legal forms; Bangkok-heavy, like the real market.
+INSERT INTO sales.customers
+SELECT row_number() OVER () AS customer_id,
+       p || ' ' || i || ' ' || f AS company_name,
+       (ARRAY['Enterprise', 'SME', 'SME', 'Government', 'Education'])[1 + floor(random() * 5)::int],
+       (ARRAY[1, 1, 1, 1, 2, 2, 3, 4, 5, 6])[1 + floor(random() * 10)::int],
+       timestamptz '2023-01-01 00:00+07' + random() * interval '700 days'
+FROM unnest(ARRAY['Siam', 'Chao Phraya', 'Lanna', 'Isan', 'Andaman', 'Rattanakosin', 'Krungthep', 'Mekong', 'Ayutthaya', 'Sukhothai']) p,
+     unnest(ARRAY['Logistics', 'Foods', 'Bank', 'Hospital', 'University', 'Retail', 'Energy', 'Telecom', 'Insurance', 'Motors']) i,
+     unnest(ARRAY['Co., Ltd.', 'PCL', 'Group']) f;
+
+DO $$
+DECLARE
+    target_lines constant int := 10000;
+    first_day    constant date := date '2025-01-01';
+    last_day     constant date := date '2026-12-01';
+    span         int := last_day - first_day;
+    lines        int := 0;
+    n            int := 0;
+    d            date;
+    cust_id      int;
+    cust         record;
+    rep          text;
+    chan         text;
+    n_lines      int;
+    course       record;
+    seats        int;
+    price        numeric;
+    disc         numeric;
+    used         text[];
+BEGIN
+    WHILE lines < target_lines LOOP
+        -- Business grows over time (later days more likely); Songkran week and New Year are quiet; no weekends.
+        d := first_day + floor(span * power(random(), 0.8))::int;
+        CONTINUE WHEN extract(isodow FROM d) >= 6;
+        CONTINUE WHEN (to_char(d, 'MM-DD') BETWEEN '04-10' AND '04-17' OR to_char(d, 'MM-DD') >= '12-24') AND random() < 0.7;
+
+        n := n + 1;
+        cust_id := 1 + floor(random() * 300)::int;  -- drawn once (random() in a WHERE runs per row)
+        SELECT * INTO STRICT cust FROM sales.customers WHERE customer_id = cust_id;
+        -- 70% of deals go to the rep based in the customer's region (if there is one).
+        SELECT rep_code INTO rep FROM sales.sales_reps WHERE home_region_id = cust.region_id;
+        IF rep IS NULL OR random() < 0.3 THEN
+            rep := (ARRAY['REP01', 'REP01', 'REP02', 'REP02', 'REP03', 'REP04'])[1 + floor(random() * 6)::int];
+        END IF;
+        chan := (ARRAY['PUBLIC', 'PUBLIC', 'HYBRID', 'INHOUSE'])[1 + floor(random() * 4)::int];
+
+        INSERT INTO sales.orders VALUES (
+            n,
+            'SO-' || to_char(d, 'YYMM') || '-' || lpad(n::text, 5, '0'),
+            cust.customer_id, rep, chan,
+            CASE WHEN random() < 0.03 THEN 'cancelled' WHEN d < last_day - 30 THEN 'invoiced' ELSE 'confirmed' END,
+            (d + time '09:00' + random() * interval '8 hours') AT TIME ZONE 'Asia/Bangkok'
+        );
+
+        n_lines := least(target_lines - lines, CASE WHEN chan = 'INHOUSE' THEN 1 + floor(random() * 2)::int ELSE 1 + floor(random() * 3)::int END);
+        used := '{}';
+        FOR i IN 1..n_lines LOOP
+            SELECT * INTO course FROM sales.courses WHERE NOT (course_code = ANY (used)) ORDER BY random() LIMIT 1;
+            used := used || course.course_code;
+            IF chan = 'INHOUSE' THEN
+                seats := 1;  -- one private session for a group
+                price := round(course.inhouse_price * (0.85 + random() * 0.3)::numeric, -3);
+            ELSE
+                seats := CASE WHEN chan = 'HYBRID' THEN 2 + floor(random() * 9)::int ELSE 1 + floor(power(random(), 1.6) * 12)::int END;
+                price := course.list_price_per_seat;
+            END IF;
+            IF d >= date '2026-01-01' THEN price := round(price * 1.05, -1); END IF;  -- 2026 price list
+            disc := (ARRAY[0, 0, 0, 0, 0, 0, 0, 5, 5, 10])[1 + floor(random() * 10)::int];
+            INSERT INTO sales.order_lines VALUES (n, i, course.course_code, seats, price, disc);
+        END LOOP;
+        lines := lines + n_lines;
+    END LOOP;
+END $$;
+
+-- Targets per rep and fiscal year, set near what each rep actually sold (90-115%) so % of target varies.
+-- FY2025 (Oct 2024 - Sep 2025) has data from January only; FY2027 is in progress, so its target is
+-- based on FY2026 plus 10% growth.
+WITH actual AS (
+    SELECT o.rep_code,
+           extract(year FROM o.ordered_at AT TIME ZONE 'Asia/Bangkok')::int
+             + CASE WHEN extract(month FROM o.ordered_at AT TIME ZONE 'Asia/Bangkok') >= 10 THEN 1 ELSE 0 END AS fiscal_year,
+           sum(l.seats * l.unit_price * (1 - l.discount_pct / 100)) AS net
+    FROM sales.orders o JOIN sales.order_lines l USING (order_id)
+    WHERE o.status <> 'cancelled'
+    GROUP BY 1, 2
+)
+INSERT INTO sales.rep_targets
+SELECT rep_code, fiscal_year, round(net * (0.9 + random() * 0.25)::numeric, -4) FROM actual WHERE fiscal_year IN (2025, 2026)
+UNION ALL
+SELECT rep_code, 2027, round(net * 1.1, -4) FROM actual WHERE fiscal_year = 2026;
+
+ANALYZE;
+```
+
+**`deploy/demo-postgres/03_reader.sh`**
+
+```bash
+#!/bin/sh
+# Read-only login for the dashboard's refresher. READER_PASSWORD comes from deploy/demo-postgres.env
+# (server only, mode 600, created by deploy.sh); it is passed as a psql variable, never echoed.
+set -eu
+psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v pw="$READER_PASSWORD" <<'SQL'
+CREATE ROLE dashboard_reader LOGIN PASSWORD :'pw';
+ALTER ROLE dashboard_reader SET default_transaction_read_only = on;
+GRANT CONNECT ON DATABASE sales_demo TO dashboard_reader;
+GRANT USAGE ON SCHEMA sales TO dashboard_reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA sales TO dashboard_reader;
+SQL
+```
 
 The hostname, server and tunnel ID below are this deployment's values (`agentic-dashboard.praponb.com`, `prapon@192.168.1.49`); replace them for your own. Order matters: **create the Access application before the DNS record**, so the hostname is never reachable without a login.
 
@@ -4539,7 +4826,7 @@ The hostname, server and tunnel ID below are this deployment's values (`agentic-
    cloudflared tunnel --config deploy/cloudflared/config.yml route dns <id> <hostname>
    ```
    Put the ID into `deploy/cloudflared/config.yml`. Keep the credentials file out of git. Always pass `--config` and the ID: if `~/.cloudflared/config.yml` names another tunnel, `route dns <name> <host>` routes to *that* tunnel.
-3. **Deploy:** `deploy/deploy.sh` copies the project to the server (no venv, data or secrets), sends the credentials file with mode 600, builds the images and starts the three containers. Re-run it to update. To refresh outside the schedule: `docker compose exec refresher python scripts/refresh_warehouse.py --once`.
+3. **Deploy:** `deploy/deploy.sh` copies the project to the server (no venv, data or secrets), sends the credentials file with mode 600, builds the images and starts the four containers (`demo-postgres`, `refresher`, `dashboard`, `tunnel`). Re-run it to update. To refresh outside the schedule: `docker compose exec refresher python scripts/refresh_warehouse.py --once`.
 
 **`Dockerfile.dashboard`**
 
@@ -4595,7 +4882,7 @@ RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin refresher \
  && chmod -R a+rX /opt/duckdb_extensions
 # ^ the root filesystem is read-only at run time, so the extract writes data_lake/ into /tmp,
 #   and DuckDB's postgres extension (scripts/extract_postgres.py) is installed here at build time
-COPY scripts/refresh_warehouse.py scripts/extract_postgres.py scripts/publish_marts_to_postgres.py scripts/
+COPY scripts/refresh_warehouse.py scripts/extract_postgres.py scripts/publish_marts_to_postgres.py scripts/postgres_mapping.sql scripts/
 ENV PATH=/opt/dbt-venv/bin:$PATH \
     HOME=/tmp \
     TZ=Asia/Bangkok \
@@ -4676,7 +4963,7 @@ name: agentic-dashboard
 # Cloudflare Access (login) protects the hostname; the app itself has no row-level security.
 # Deploy from the Mac with deploy/deploy.sh. deploy/.env holds HOST_UID/HOST_GID (written by it).
 # Refresh now:  docker compose exec refresher python scripts/refresh_warehouse.py --once
-# The data source is the mock generator for now. Inspect the Postgres source (read-only):
+# Data source: PostgreSQL (demo-postgres for now), mapped by scripts/postgres_mapping.sql. Inspect it read-only:
 #   docker compose exec refresher python scripts/extract_postgres.py --inspect
 
 services:
@@ -4690,6 +4977,7 @@ services:
       - path: source.env          # Postgres login (PGHOST, PGUSER, PGPASSWORD…); server only, mode 600
         required: false
     environment:
+      REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py   # maps via scripts/postgres_mapping.sql
       REFRESH_EVERY_MIN: "60"     # on the hour
       REFRESH_STALE_HOURS: "3"    # healthcheck turns unhealthy after 3 h without a success
     volumes:
@@ -4698,6 +4986,36 @@ services:
     tmpfs:
       - /tmp                      # dbt target/logs and data_lake/ (extract output, rebuilt every run)
     cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      demo-postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  demo-postgres:
+    # Demo source database: a mock training-company ERP with 10,000 order lines (deploy/demo-postgres/,
+    # loaded once when the volume is created). For a real database, point deploy/source.env at it,
+    # then remove this service and the refresher's depends_on.
+    image: postgres:17.12-alpine
+    env_file:
+      - path: demo-postgres.env   # POSTGRES_PASSWORD, READER_PASSWORD; created by deploy.sh, mode 600
+    environment:
+      POSTGRES_DB: sales_demo
+    volumes:
+      - demo-pgdata:/var/lib/postgresql/data
+      - ./demo-postgres:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:55432:5432"    # psql/DBeaver through an SSH tunnel only; not reachable from the LAN
+    healthcheck:
+      # Healthy only once init has finished: the reader login is created last (03_reader.sh). If init
+      # fails half-way, Postgres still starts on restart, so pg_isready alone would hide that.
+      test: ["CMD-SHELL", "psql -h 127.0.0.1 -U postgres -d sales_demo -tAc \"SELECT 1 FROM pg_roles WHERE rolname = 'dashboard_reader'\" | grep -q 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+      start_interval: 2s
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
@@ -4742,6 +5060,7 @@ services:
 
 volumes:
   warehouse:   # warehouse.duckdb + refresh_status.json; survives redeploys
+  demo-pgdata: # demo source database
 ```
 
 **`deploy/cloudflared/config.yml`**
@@ -4772,7 +5091,8 @@ ingress:
 #
 # Copies the project (no local data, venv or secrets) to ~/agentic-dashboard on the server,
 # sends the tunnel credentials file with mode 600, then builds and starts the containers.
-# deploy/source.env (Postgres login for the refresher) exists only on the server and is never copied or deleted.
+# deploy/source.env (Postgres login for the refresher) and deploy/demo-postgres.env exist only on the
+# server and are never copied or deleted. If missing, they are created for the demo database.
 # The image build runs `dbt build`, so a failing dbt test stops the deploy. The data lives in the
 # `warehouse` volume and survives deploys; the refresher container rebuilds it every hour.
 set -euo pipefail
@@ -4792,11 +5112,27 @@ rsync -az --delete \
   --exclude .venv/ --exclude '__pycache__/' --exclude .pytest_cache/ --exclude target/ \
   --exclude logs/ --exclude dbt_packages/ --exclude data_lake/ --exclude 'warehouse.duckdb*' \
   --exclude .env --exclude docker/.env --exclude .mcp.json --exclude .user.yml \
-  --exclude 'deploy/.env' --exclude 'deploy/source.env' --exclude 'deploy/cloudflared/*.json' \
+  --exclude 'deploy/.env' --exclude 'deploy/source.env' --exclude 'deploy/demo-postgres.env' --exclude 'deploy/cloudflared/*.json' \
   "$PROJECT/" "$HOST:$REMOTE_DIR/"
 
 echo "==> Sending tunnel credentials (mode 600)"
 ssh "$HOST" "umask 077 && cat > $REMOTE_DIR/deploy/cloudflared/$TUNNEL_ID.json && chmod 600 $REMOTE_DIR/deploy/cloudflared/$TUNNEL_ID.json" < "$CREDS"
+
+echo "==> Demo database secrets (created once on the server, mode 600, never printed)"
+ssh "$HOST" "REMOTE_DIR=$REMOTE_DIR sh -s" <<'EOS'
+set -eu
+cd "$REMOTE_DIR/deploy"
+umask 077
+if [ ! -f demo-postgres.env ]; then
+  printf 'POSTGRES_PASSWORD=%s\nREADER_PASSWORD=%s\n' "$(openssl rand -hex 24)" "$(openssl rand -hex 24)" > demo-postgres.env
+  echo "created deploy/demo-postgres.env"
+fi
+if [ ! -f source.env ]; then  # never overwrites a source.env pointing at a real database
+  reader=$(sed -n 's/^READER_PASSWORD=//p' demo-postgres.env)
+  printf 'PGHOST=demo-postgres\nPGPORT=5432\nPGDATABASE=sales_demo\nPGUSER=dashboard_reader\nPGPASSWORD=%s\n' "$reader" > source.env
+  echo "created deploy/source.env (demo database)"
+fi
+EOS
 
 echo "==> Building and starting containers (runs dbt build; first run takes a few minutes)"
 ssh "$HOST" "cd $REMOTE_DIR/deploy \
@@ -4831,4 +5167,4 @@ ssh "$HOST" "cd $REMOTE_DIR/deploy \
 - **Direct Postgres access bypasses RLS:** Postgres is published on `127.0.0.1:5432` for the publish script. Anyone using that port reads all rows.
 - **Enterprise stack tested on one machine:** Docker 29.9.3 on macOS (arm64). Re-run `check_enterprise_stack.py` after upgrading image tags.
 - **Dashboard has no RLS:** the Section 11 page shows every row to whoever can open it. Its only protection when hosted is the Cloudflare Access login.
-- **Hosted dashboard still uses mock data:** the hourly refresh, its volume and the PostgreSQL extract are in place. Switching over needs the server's `deploy/source.env` and a deployment-specific `scripts/postgres_mapping.sql` (Section 11.3).
+- **Hosted dashboard reads a demo database:** the PostgreSQL source is `demo-postgres` (mock ERP data). A real database needs its login in `deploy/source.env` and an adapted `scripts/postgres_mapping.sql` (Section 11.3).

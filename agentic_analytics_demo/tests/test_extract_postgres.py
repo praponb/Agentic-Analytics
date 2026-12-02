@@ -1,6 +1,6 @@
 """Tests for scripts/extract_postgres.py. A DuckDB file stands in for Postgres (EXTRACT_SOURCE_ATTACH),
-so no database server is needed. The real mapping (scripts/postgres_mapping.sql) gets its own test
-once it exists."""
+so no database server is needed. The last test runs the real mapping (scripts/postgres_mapping.sql)
+on a DuckDB copy of the demo ERP tables (deploy/demo-postgres/)."""
 
 import sys
 from pathlib import Path
@@ -99,3 +99,40 @@ def test_unreachable_source_reports_without_password(monkeypatch):
     with pytest.raises(ep.ExtractError, match="could not attach the source") as info:
         ep.connect()
     assert "s3cret-pw" not in str(info.value)
+
+
+def test_real_mapping_on_demo_erp_shape(tmp_path, monkeypatch):
+    """scripts/postgres_mapping.sql against the deploy/demo-postgres tables (same columns, in DuckDB):
+    cancelled orders dropped, discount folded into unit_price, Bangkok date, customer's region."""
+    db = tmp_path / "erp.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("SET TimeZone = 'UTC'")
+        con.execute("CREATE SCHEMA sales")
+        con.execute("CREATE TABLE sales.regions AS SELECT * FROM (VALUES (1, 'Bangkok'), (4, 'North')) t(region_id, region_name)")
+        con.execute("""CREATE TABLE sales.sales_reps AS SELECT * FROM (VALUES
+            ('REP01', 'Boonsom', 'Rattanakul', 1), ('REP03', 'Somchai', 'Jaidee', 4)) t(rep_code, first_name, last_name, home_region_id)""")
+        con.execute("CREATE TABLE sales.courses AS SELECT * FROM (VALUES ('PBI-101', 'Power BI Essentials')) t(course_code, title)")
+        con.execute("CREATE TABLE sales.customers AS SELECT * FROM (VALUES (7, 'Lanna Foods PCL', 4)) t(customer_id, company_name, region_id)")
+        con.execute("""CREATE TABLE sales.orders AS SELECT * FROM (VALUES
+            (1, 'SO-2610-00001', 7, 'REP01', 'PUBLIC', 'invoiced', TIMESTAMPTZ '2026-09-30 18:00:00+00'),
+            (2, 'SO-2610-00002', 7, 'REP03', 'INHOUSE', 'cancelled', TIMESTAMPTZ '2026-10-02 03:00:00+00')
+        ) t(order_id, order_number, customer_id, rep_code, channel, status, ordered_at)""")
+        con.execute("""CREATE TABLE sales.order_lines AS SELECT * FROM (VALUES
+            (1, 1, 'PBI-101', 3, 6830.00::DECIMAL(10,2), 10.0::DECIMAL(4,1)),
+            (2, 1, 'PBI-101', 1, 55000.00::DECIMAL(10,2), 0.0::DECIMAL(4,1))
+        ) t(order_id, line_no, course_code, seats, unit_price, discount_pct)""")
+        con.execute("""CREATE TABLE sales.rep_targets AS SELECT * FROM (VALUES
+            ('REP01', 2027, 1500000.00::DECIMAL(14,2))) t(rep_code, fiscal_year, target_thb)""")
+    monkeypatch.setenv("EXTRACT_SOURCE_ATTACH", f"ATTACH '{db}' AS src (READ_ONLY)")
+    lake = tmp_path / "lake"
+    with ep.connect() as con:
+        assert ep.extract(con, ep.DEFAULT_MAPPING, lake) == {"sales": 1, "targets": 1}
+    with duckdb.connect() as con:
+        row = con.execute(f"SELECT * FROM read_parquet('{lake}/raw_sales_2026.parquet')").fetchone()
+        target = con.execute(f"SELECT * FROM read_csv_auto('{lake}/sales_targets.csv')").fetchone()
+    order_id, sale_date, rep_id, rep_name, region, course, channel, qty, unit_price, amount = row
+    assert (order_id, rep_id, rep_name, region, course, channel, qty) == (
+        "SO-2610-00001-1", "REP01", "Boonsom", "North", "Power BI Essentials", "Public", 3)
+    assert str(sale_date) == "2026-10-01"  # 18:00 UTC on 30 Sep = 01:00 on 1 Oct in Bangkok (FY2027)
+    assert float(unit_price) == 6147.0 and float(amount) == 18441.0  # 6,830 less 10%
+    assert target == ("REP01", "Boonsom", 2027, 1500000.0)

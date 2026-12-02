@@ -49,7 +49,7 @@ RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin refresher \
  && chmod -R a+rX /opt/duckdb_extensions
 # ^ the root filesystem is read-only at run time, so the extract writes data_lake/ into /tmp,
 #   and DuckDB's postgres extension (scripts/extract_postgres.py) is installed here at build time
-COPY scripts/refresh_warehouse.py scripts/extract_postgres.py scripts/publish_marts_to_postgres.py scripts/
+COPY scripts/refresh_warehouse.py scripts/extract_postgres.py scripts/publish_marts_to_postgres.py scripts/postgres_mapping.sql scripts/
 ENV PATH=/opt/dbt-venv/bin:$PATH \
     HOME=/tmp \
     TZ=Asia/Bangkok \

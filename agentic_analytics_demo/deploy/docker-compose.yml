@@ -8,7 +8,7 @@ name: agentic-dashboard
 # Cloudflare Access (login) protects the hostname; the app itself has no row-level security.
 # Deploy from the Mac with deploy/deploy.sh. deploy/.env holds HOST_UID/HOST_GID (written by it).
 # Refresh now:  docker compose exec refresher python scripts/refresh_warehouse.py --once
-# The data source is the mock generator for now. Inspect the Postgres source (read-only):
+# Data source: PostgreSQL (demo-postgres for now), mapped by scripts/postgres_mapping.sql. Inspect it read-only:
 #   docker compose exec refresher python scripts/extract_postgres.py --inspect
 
 services:
@@ -22,6 +22,7 @@ services:
       - path: source.env          # Postgres login (PGHOST, PGUSER, PGPASSWORD…); server only, mode 600
         required: false
     environment:
+      REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py   # maps via scripts/postgres_mapping.sql
       REFRESH_EVERY_MIN: "60"     # on the hour
       REFRESH_STALE_HOURS: "3"    # healthcheck turns unhealthy after 3 h without a success
     volumes:
@@ -30,6 +31,36 @@ services:
     tmpfs:
       - /tmp                      # dbt target/logs and data_lake/ (extract output, rebuilt every run)
     cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      demo-postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  demo-postgres:
+    # Demo source database: a mock training-company ERP with 10,000 order lines (deploy/demo-postgres/,
+    # loaded once when the volume is created). For a real database, point deploy/source.env at it,
+    # then remove this service and the refresher's depends_on.
+    image: postgres:17.12-alpine
+    env_file:
+      - path: demo-postgres.env   # POSTGRES_PASSWORD, READER_PASSWORD; created by deploy.sh, mode 600
+    environment:
+      POSTGRES_DB: sales_demo
+    volumes:
+      - demo-pgdata:/var/lib/postgresql/data
+      - ./demo-postgres:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:55432:5432"    # psql/DBeaver through an SSH tunnel only; not reachable from the LAN
+    healthcheck:
+      # Healthy only once init has finished: the reader login is created last (03_reader.sh). If init
+      # fails half-way, Postgres still starts on restart, so pg_isready alone would hide that.
+      test: ["CMD-SHELL", "psql -h 127.0.0.1 -U postgres -d sales_demo -tAc \"SELECT 1 FROM pg_roles WHERE rolname = 'dashboard_reader'\" | grep -q 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+      start_interval: 2s
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
@@ -74,3 +105,4 @@ services:
 
 volumes:
   warehouse:   # warehouse.duckdb + refresh_status.json; survives redeploys
+  demo-pgdata: # demo source database

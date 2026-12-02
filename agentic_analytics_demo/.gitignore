@@ -14,4 +14,5 @@ docker/cube_schema/.cubestore/
 .user.yml
 deploy/.env
 deploy/source.env
+deploy/demo-postgres.env
 deploy/cloudflared/*.json
