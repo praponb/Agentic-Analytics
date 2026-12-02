@@ -391,6 +391,7 @@ A small web page for one trusted viewer, built on the marts from step 6 of Secti
 | Targets exist per rep and fiscal year, so target figures ignore the region, channel and course filters, and the page says so. | Otherwise % of target would compare filtered actuals with an unfiltered target. |
 | Fiscal year runs October–September, named by its end year (`dim_date`); the month chart always shows all 12 fiscal months, zero-filled. | Matches the `fiscal_year_naming = end` setting. |
 | Charts use one colour pair that passes contrast and colour-blind checks in both light and dark themes (`#3987e5` actual, `#d95926` target), with a legend, tooltips and a table view. | Streamlit's theme detection lags, so per-theme colours flicker. |
+| Hosted, the warehouse is rebuilt every hour into a **staging file**, checked (all marts present, `fact_sales` not empty), then swapped in with an atomic rename (`scripts/refresh_warehouse.py`). A failed refresh leaves the previous file live, and the page says when the last refresh failed. | Readers never see a half-built file, and bad source data never replaces good data. |
 
 ### 11.2 Files
 
@@ -415,11 +416,21 @@ dashboard = [
 
 The tests build their own small warehouse, so they need no dbt run. Without Streamlit installed they skip themselves.
 
+The hourly refresh job (hosted copy, Section 11.3) and its tests. The tests replace the extract and dbt steps with tiny fake commands:
+
+<<PFILE:scripts/refresh_warehouse.py:python>>
+
+<<PFILE:tests/test_refresh_warehouse.py:python>>
+
 ### 11.3 Hosting (Docker + Cloudflare Tunnel + Cloudflare Access)
 
 ```text
 browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel container ─► dashboard:8501
+                                                                                     │ reads (read-only)
+refresher (every hour: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse`
 ```
+
+The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step is the mock generator for now; for real data, set `REFRESH_EXTRACT_CMD` to a command that fills `data_lake/`, and adjust the dbt sources if the files change.
 
 The hostname, server and tunnel ID below are this deployment's values (`agentic-dashboard.praponb.com`, `prapon@192.168.1.49`); replace them for your own. Order matters: **create the Access application before the DNS record**, so the hostname is never reachable without a login.
 
@@ -430,7 +441,7 @@ The hostname, server and tunnel ID below are this deployment's values (`agentic-
    cloudflared tunnel --config deploy/cloudflared/config.yml route dns <id> <hostname>
    ```
    Put the ID into `deploy/cloudflared/config.yml`. Keep the credentials file out of git. Always pass `--config` and the ID: if `~/.cloudflared/config.yml` names another tunnel, `route dns <name> <host>` routes to *that* tunnel.
-3. **Deploy:** `deploy/deploy.sh` copies the project to the server (no venv, data or secrets), sends the credentials file with mode 600, builds the image and starts both containers. Re-run it to update.
+3. **Deploy:** `deploy/deploy.sh` copies the project to the server (no venv, data or secrets), sends the credentials file with mode 600, builds the images and starts the three containers. Re-run it to update. To refresh outside the schedule: `docker compose exec refresher python scripts/refresh_warehouse.py --once`.
 
 <<PFILE:Dockerfile.dashboard:dockerfile>>
 
@@ -443,9 +454,9 @@ The hostname, server and tunnel ID below are this deployment's values (`agentic-
 <<PFILE:deploy/deploy.sh:bash>>
 
 **Checks after deploy:**
-- On the server: `docker compose ps` shows the dashboard as `healthy`; `curl -s 127.0.0.1:8502/_stcore/health` prints `ok`; `docker compose logs tunnel` shows 4 *Registered tunnel connection* lines.
+- On the server: `docker compose ps` shows the refresher and the dashboard as `healthy`; `docker compose logs refresher` shows `refreshed /data/warehouse.duckdb`; `curl -s 127.0.0.1:8502/_stcore/health` prints `ok`; `docker compose logs tunnel` shows 4 *Registered tunnel connection* lines.
 - Without a login, `curl -sI https://<hostname>/_stcore/health` returns `302` to `<team>.cloudflareaccess.com`, never `ok`.
-- After logging in, the page shows the Section 10 step 8 figures.
+- After logging in, the page shows the Section 10 step 8 figures and, under the title, *Data refreshed HH:MM Bangkok time (hourly).*
 
 ---
 
@@ -463,4 +474,4 @@ The hostname, server and tunnel ID below are this deployment's values (`agentic-
 - **Direct Postgres access bypasses RLS:** Postgres is published on `127.0.0.1:5432` for the publish script. Anyone using that port reads all rows.
 - **Enterprise stack tested on one machine:** Docker 29.9.3 on macOS (arm64). Re-run `check_enterprise_stack.py` after upgrading image tags.
 - **Dashboard has no RLS:** the Section 11 page shows every row to whoever can open it. Its only protection when hosted is the Cloudflare Access login.
-- **Hosted dashboard data is rebuilt per deploy:** the image builds the mock lake and warehouse at build time, so the hosted page changes only when `deploy/deploy.sh` runs. Pointing it at real data needs a volume with a warehouse file and a refresh schedule instead.
+- **Hosted dashboard still uses mock data:** the hourly refresh and its volume are in place, but the extract step is the mock generator. Real data needs a `REFRESH_EXTRACT_CMD` for the source, and possibly matching dbt sources.

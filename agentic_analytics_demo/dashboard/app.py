@@ -45,6 +45,11 @@ def fmt_thb(value: float) -> str:
 st.title("Agentic Analytics Dashboard")
 st.caption("agentic-dashboard.praponb.com · sales from the dbt marts in warehouse.duckdb")
 
+note = data.refresh_note(data.refresh_status(), datetime.now(data.BANGKOK))
+if note:
+    level, text = note
+    (st.caption if level == "ok" else st.warning)(text)
+
 path = data.warehouse_path()
 try:
     lines, targets, fiscal_years = load(path.stat().st_mtime if path.exists() else 0.0)

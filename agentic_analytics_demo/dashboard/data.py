@@ -8,15 +8,17 @@ warehouse is visible, which is why the app only listens on 127.0.0.1.
 
 from __future__ import annotations
 
+import json
 import os
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import duckdb
 import pandas as pd
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
+BANGKOK = timezone(timedelta(hours=7), "Asia/Bangkok")
 
 
 class WarehouseUnavailable(RuntimeError):
@@ -26,6 +28,37 @@ class WarehouseUnavailable(RuntimeError):
 def warehouse_path() -> Path:
     raw = os.environ.get("DASHBOARD_DUCKDB_PATH") or os.environ.get("DUCKDB_PATH") or PROJECT_DIR / "warehouse.duckdb"
     return Path(raw).resolve()
+
+
+def refresh_status() -> dict | None:
+    """refresh_status.json written next to the warehouse by scripts/refresh_warehouse.py
+    (hosted copy only). None when there is no such file, e.g. a local dbt build."""
+    path = warehouse_path().with_name("refresh_status.json")
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def refresh_note(status: dict | None, now: datetime, stale_hours: float = 2.0) -> tuple[str, str] | None:
+    """(level, text) for the dashboard header: level is "ok" or "warn". Times in Bangkok time."""
+    if not status:
+        return None
+
+    def bkk(value: str) -> datetime:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(BANGKOK)
+
+    success = status.get("last_success")
+    if not success:
+        return "warn", "Data has not been refreshed since deploy yet (showing the data built into the image)."
+    when = bkk(success)
+    shown = when.strftime("%H:%M Bangkok time") if when.date() == now.astimezone(BANGKOK).date() else when.strftime("%d %b %H:%M Bangkok time")
+    if status.get("ok") is False and status.get("last_attempt"):
+        failed = bkk(status["last_attempt"]).strftime("%H:%M")
+        return "warn", f"The last refresh at {failed} failed; showing data from {shown}."
+    if (now - when).total_seconds() > stale_hours * 3600:
+        return "warn", f"Data last refreshed {shown}, which is over {stale_hours:g} h ago."
+    return "ok", f"Data refreshed {shown} (hourly)."
 
 
 def _query(sql: str, params: list | None = None) -> pd.DataFrame:

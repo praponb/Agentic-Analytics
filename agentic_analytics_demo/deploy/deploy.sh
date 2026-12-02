@@ -6,7 +6,8 @@
 #
 # Copies the project (no local data, venv or secrets) to ~/agentic-dashboard on the server,
 # sends the tunnel credentials file with mode 600, then builds and starts the containers.
-# The image build runs `dbt build`, so a failing dbt test stops the deploy.
+# The image build runs `dbt build`, so a failing dbt test stops the deploy. The data lives in the
+# `warehouse` volume and survives deploys; the refresher container rebuilds it every hour.
 set -euo pipefail
 
 HOST="${DEPLOY_HOST:-prapon@192.168.1.49}"
@@ -34,8 +35,9 @@ echo "==> Building and starting containers (runs dbt build; first run takes a fe
 ssh "$HOST" "cd $REMOTE_DIR/deploy \
   && printf 'HOST_UID=%s\nHOST_GID=%s\n' \"\$(id -u)\" \"\$(id -g)\" > .env \
   && docker compose up -d --build --remove-orphans \
-  && for i in \$(seq 1 30); do \
+  && for i in \$(seq 1 60); do \
        [ \"\$(docker inspect -f '{{.State.Health.Status}}' agentic-dashboard-dashboard-1 2>/dev/null)\" = healthy ] && break; sleep 2; \
      done \
+  && docker compose logs --no-log-prefix --tail 5 refresher \
   && docker compose ps --format '{{.Service}}: {{.State}} {{.Status}}' \
   && echo -n 'health: ' && curl -s http://127.0.0.1:8502/_stcore/health && echo"

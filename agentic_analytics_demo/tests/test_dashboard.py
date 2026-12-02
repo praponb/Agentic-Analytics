@@ -5,9 +5,10 @@ Uses a small synthetic warehouse (same marts columns as the dbt project), so it 
 need a dbt build.
 """
 
+import json
 import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import duckdb
@@ -121,6 +122,28 @@ def test_app_renders_and_filters(warehouse):
     metrics = {m.label: m.value for m in at.metric}
     assert metrics["Revenue"] == "฿5,000" and metrics["Target"] == "฿16,000"  # target ignores region
     assert not at.exception
+
+
+def test_refresh_note():
+    now = datetime(2026, 12, 2, 7, 30, tzinfo=timezone.utc)  # 14:30 Bangkok time
+    assert data.refresh_note(None, now) is None
+    ok = {"ok": True, "last_attempt": "2026-12-02T07:00:00Z", "last_success": "2026-12-02T07:00:05Z"}
+    assert data.refresh_note(ok, now) == ("ok", "Data refreshed 14:00 Bangkok time (hourly).")
+    failed = ok | {"ok": False, "last_attempt": "2026-12-02T07:00:00Z", "last_success": "2026-12-02T06:00:05Z"}
+    assert data.refresh_note(failed, now) == ("warn", "The last refresh at 14:00 failed; showing data from 13:00 Bangkok time.")
+    stale = ok | {"last_success": "2026-12-01T03:00:00Z"}
+    assert data.refresh_note(stale, now) == ("warn", "Data last refreshed 01 Dec 10:00 Bangkok time, which is over 2 h ago.")
+    assert data.refresh_note({"started_at": "2026-12-02T07:29:00Z"}, now)[0] == "warn"
+
+
+def test_app_shows_refresh_time(warehouse):
+    stamp = datetime.now(timezone.utc).replace(microsecond=0)
+    (warehouse.parent / "refresh_status.json").write_text(
+        json.dumps({"ok": True, "last_success": stamp.isoformat().replace("+00:00", "Z")})
+    )
+    at = AppTest.from_file(str(APP), default_timeout=60).run()
+    assert not at.exception and not at.warning
+    assert any("Bangkok time (hourly)" in c.value for c in at.caption)
 
 
 def test_app_reports_missing_warehouse(tmp_path, monkeypatch):

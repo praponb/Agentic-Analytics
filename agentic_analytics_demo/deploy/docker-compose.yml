@@ -1,17 +1,45 @@
 name: agentic-dashboard
 
 # Sales dashboard at https://agentic-dashboard.praponb.com
-#   dashboard: Streamlit (image builds the warehouse with dbt; see ../Dockerfile.dashboard)
+#   refresher: rebuilds the warehouse every hour (extract -> dbt build -> validate -> atomic swap)
+#              into the `warehouse` volume; a failed run keeps the previous data live.
+#   dashboard: Streamlit, reads /data/warehouse.duckdb from that volume (read-only)
 #   tunnel:    dedicated Cloudflare Tunnel -> http://dashboard:8501 (no inbound ports needed)
 # Cloudflare Access (login) protects the hostname; the app itself has no row-level security.
 # Deploy from the Mac with deploy/deploy.sh. deploy/.env holds HOST_UID/HOST_GID (written by it).
+# Refresh now:  docker compose exec refresher python scripts/refresh_warehouse.py --once
+# The data source is the mock generator for now; set REFRESH_EXTRACT_CMD for a real one.
 
 services:
+  refresher:
+    build:
+      context: ..
+      dockerfile: Dockerfile.dashboard
+      target: refresher
+    image: agentic-dashboard-refresher:latest
+    environment:
+      REFRESH_EVERY_MIN: "60"     # on the hour
+      REFRESH_STALE_HOURS: "3"    # healthcheck turns unhealthy after 3 h without a success
+    volumes:
+      - warehouse:/data
+    read_only: true
+    tmpfs:
+      - /tmp                      # dbt target/logs and data_lake/ (extract output, rebuilt every run)
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
   dashboard:
     build:
       context: ..
       dockerfile: Dockerfile.dashboard
+      target: runtime
     image: agentic-dashboard:latest
+    environment:
+      DASHBOARD_DUCKDB_PATH: /data/warehouse.duckdb
+    volumes:
+      - warehouse:/data:ro
     ports:
       - "127.0.0.1:8502:8501"   # on-server checks only (8501 is used by another app)
     read_only: true
@@ -20,6 +48,9 @@ services:
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
+    depends_on:
+      refresher:
+        condition: service_healthy
     restart: unless-stopped
 
   tunnel:
@@ -36,3 +67,6 @@ services:
       dashboard:
         condition: service_healthy
     restart: unless-stopped
+
+volumes:
+  warehouse:   # warehouse.duckdb + refresh_status.json; survives redeploys

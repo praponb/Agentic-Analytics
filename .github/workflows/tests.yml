@@ -142,6 +142,20 @@ jobs:
           docker ps -a --filter name=dash --format '{{.Names}}: {{.Status}}'
           test "$(curl -s http://127.0.0.1:8502/_stcore/health)" = ok
 
+      - name: Refresher image (hourly refresh) runs one real refresh
+        run: |
+          docker build -f Dockerfile.dashboard --target refresher -t agentic-dashboard-refresher:ci .
+          docker run -d --name refresher --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges:true -v ci-warehouse:/data agentic-dashboard-refresher:ci
+          for i in $(seq 1 60); do
+            docker logs refresher 2>&1 | grep -qE "refreshed /data|refresh FAILED" && break
+            sleep 2
+          done
+          docker logs refresher 2>&1 | grep -q "refreshed /data/warehouse.duckdb"
+          docker exec refresher python scripts/refresh_warehouse.py --healthcheck
+
       - name: Container logs
         if: always()
-        run: docker logs dash 2>&1 | tail -40 || true
+        run: |
+          docker logs dash 2>&1 | tail -40 || true
+          docker logs refresher 2>&1 | tail -40 || true

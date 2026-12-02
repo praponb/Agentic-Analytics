@@ -3218,6 +3218,7 @@ A small web page for one trusted viewer, built on the marts from step 6 of Secti
 | Targets exist per rep and fiscal year, so target figures ignore the region, channel and course filters, and the page says so. | Otherwise % of target would compare filtered actuals with an unfiltered target. |
 | Fiscal year runs October–September, named by its end year (`dim_date`); the month chart always shows all 12 fiscal months, zero-filled. | Matches the `fiscal_year_naming = end` setting. |
 | Charts use one colour pair that passes contrast and colour-blind checks in both light and dark themes (`#3987e5` actual, `#d95926` target), with a legend, tooltips and a table view. | Streamlit's theme detection lags, so per-theme colours flicker. |
+| Hosted, the warehouse is rebuilt every hour into a **staging file**, checked (all marts present, `fact_sales` not empty), then swapped in with an atomic rename (`scripts/refresh_warehouse.py`). A failed refresh leaves the previous file live, and the page says when the last refresh failed. | Readers never see a half-built file, and bad source data never replaces good data. |
 
 ### 11.2 Files
 
@@ -3262,15 +3263,17 @@ warehouse is visible, which is why the app only listens on 127.0.0.1.
 
 from __future__ import annotations
 
+import json
 import os
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import duckdb
 import pandas as pd
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
+BANGKOK = timezone(timedelta(hours=7), "Asia/Bangkok")
 
 
 class WarehouseUnavailable(RuntimeError):
@@ -3280,6 +3283,37 @@ class WarehouseUnavailable(RuntimeError):
 def warehouse_path() -> Path:
     raw = os.environ.get("DASHBOARD_DUCKDB_PATH") or os.environ.get("DUCKDB_PATH") or PROJECT_DIR / "warehouse.duckdb"
     return Path(raw).resolve()
+
+
+def refresh_status() -> dict | None:
+    """refresh_status.json written next to the warehouse by scripts/refresh_warehouse.py
+    (hosted copy only). None when there is no such file, e.g. a local dbt build."""
+    path = warehouse_path().with_name("refresh_status.json")
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def refresh_note(status: dict | None, now: datetime, stale_hours: float = 2.0) -> tuple[str, str] | None:
+    """(level, text) for the dashboard header: level is "ok" or "warn". Times in Bangkok time."""
+    if not status:
+        return None
+
+    def bkk(value: str) -> datetime:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(BANGKOK)
+
+    success = status.get("last_success")
+    if not success:
+        return "warn", "Data has not been refreshed since deploy yet (showing the data built into the image)."
+    when = bkk(success)
+    shown = when.strftime("%H:%M Bangkok time") if when.date() == now.astimezone(BANGKOK).date() else when.strftime("%d %b %H:%M Bangkok time")
+    if status.get("ok") is False and status.get("last_attempt"):
+        failed = bkk(status["last_attempt"]).strftime("%H:%M")
+        return "warn", f"The last refresh at {failed} failed; showing data from {shown}."
+    if (now - when).total_seconds() > stale_hours * 3600:
+        return "warn", f"Data last refreshed {shown}, which is over {stale_hours:g} h ago."
+    return "ok", f"Data refreshed {shown} (hourly)."
 
 
 def _query(sql: str, params: list | None = None) -> pd.DataFrame:
@@ -3476,6 +3510,11 @@ def fmt_thb(value: float) -> str:
 st.title("Agentic Analytics Dashboard")
 st.caption("agentic-dashboard.praponb.com · sales from the dbt marts in warehouse.duckdb")
 
+note = data.refresh_note(data.refresh_status(), datetime.now(data.BANGKOK))
+if note:
+    level, text = note
+    (st.caption if level == "ok" else st.warning)(text)
+
 path = data.warehouse_path()
 try:
     lines, targets, fiscal_years = load(path.stat().st_mtime if path.exists() else 0.0)
@@ -3652,9 +3691,10 @@ Uses a small synthetic warehouse (same marts columns as the dbt project), so it 
 need a dbt build.
 """
 
+import json
 import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import duckdb
@@ -3770,6 +3810,28 @@ def test_app_renders_and_filters(warehouse):
     assert not at.exception
 
 
+def test_refresh_note():
+    now = datetime(2026, 12, 2, 7, 30, tzinfo=timezone.utc)  # 14:30 Bangkok time
+    assert data.refresh_note(None, now) is None
+    ok = {"ok": True, "last_attempt": "2026-12-02T07:00:00Z", "last_success": "2026-12-02T07:00:05Z"}
+    assert data.refresh_note(ok, now) == ("ok", "Data refreshed 14:00 Bangkok time (hourly).")
+    failed = ok | {"ok": False, "last_attempt": "2026-12-02T07:00:00Z", "last_success": "2026-12-02T06:00:05Z"}
+    assert data.refresh_note(failed, now) == ("warn", "The last refresh at 14:00 failed; showing data from 13:00 Bangkok time.")
+    stale = ok | {"last_success": "2026-12-01T03:00:00Z"}
+    assert data.refresh_note(stale, now) == ("warn", "Data last refreshed 01 Dec 10:00 Bangkok time, which is over 2 h ago.")
+    assert data.refresh_note({"started_at": "2026-12-02T07:29:00Z"}, now)[0] == "warn"
+
+
+def test_app_shows_refresh_time(warehouse):
+    stamp = datetime.now(timezone.utc).replace(microsecond=0)
+    (warehouse.parent / "refresh_status.json").write_text(
+        json.dumps({"ok": True, "last_success": stamp.isoformat().replace("+00:00", "Z")})
+    )
+    at = AppTest.from_file(str(APP), default_timeout=60).run()
+    assert not at.exception and not at.warning
+    assert any("Bangkok time (hourly)" in c.value for c in at.caption)
+
+
 def test_app_reports_missing_warehouse(tmp_path, monkeypatch):
     monkeypatch.setenv("DASHBOARD_DUCKDB_PATH", str(tmp_path / "missing.duckdb"))
     at = AppTest.from_file(str(APP), default_timeout=60).run()
@@ -3797,11 +3859,402 @@ def test_app_reports_locked_warehouse(warehouse):
 
 The tests build their own small warehouse, so they need no dbt run. Without Streamlit installed they skip themselves.
 
+The hourly refresh job (hosted copy, Section 11.3) and its tests. The tests replace the extract and dbt steps with tiny fake commands:
+
+**`scripts/refresh_warehouse.py`**
+
+```python
+"""Refresh the hosted dashboard's warehouse: extract -> dbt build -> validate -> swap.
+
+Runs in the `refresher` container (deploy/docker-compose.yml). The dashboard reads
+<data dir>/warehouse.duckdb from a shared volume, read-only.
+
+    python scripts/refresh_warehouse.py --once          # one refresh, exit 1 on failure
+    python scripts/refresh_warehouse.py --loop          # refresh now, then every REFRESH_EVERY_MIN
+    python scripts/refresh_warehouse.py --healthcheck   # exit 0 if the data is fresh enough
+
+Each refresh builds into a staging file next to the live one, checks it, and then swaps it in
+with an atomic rename. Readers never see a half-built file. If any step fails, the previous
+warehouse stays live, and refresh_status.json records the error.
+
+Environment (all optional):
+    REFRESH_DATA_DIR     where warehouse.duckdb and refresh_status.json live (default /data)
+    REFRESH_EXTRACT_CMD  fills data_lake/ for dbt (default: the mock generator). Swap this for
+                         the real source; it runs from the project root.
+    REFRESH_DBT_CMD      default "dbt build --profiles-dir ."
+    REFRESH_SEED         a warehouse file to copy in when the data dir has none yet, so the
+                         dashboard has data before the first refresh finishes
+    REFRESH_EVERY_MIN    minutes between refreshes, aligned to the clock (default 60 = on the hour)
+    REFRESH_STALE_HOURS  --healthcheck fails after this long without a success (default 3)
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+import duckdb
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+WAREHOUSE = "warehouse.duckdb"
+STATUS = "refresh_status.json"
+STAGING_DIR = ".staging"
+LOCK = ".refresh.lock"
+REQUIRED_MARTS = ("fact_sales", "fact_sales_target", "dim_date", "dim_sales_rep", "dim_course")
+
+
+class RefreshError(RuntimeError):
+    pass
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(ts: datetime) -> str:
+    return ts.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _parse(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
+
+
+def log(message: str) -> None:
+    # Container TZ is Asia/Bangkok, so local time with offset reads as Bangkok time.
+    print(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {message}", flush=True)
+
+
+def data_dir() -> Path:
+    return Path(os.environ.get("REFRESH_DATA_DIR", "/data"))
+
+
+def _dbt_cmd() -> list[str]:
+    if os.environ.get("REFRESH_DBT_CMD"):
+        return shlex.split(os.environ["REFRESH_DBT_CMD"])
+    dbt = shutil.which("dbt") or str(Path(sys.executable).parent / "dbt")
+    return [dbt, "build", "--profiles-dir", "."]
+
+
+def _extract_cmd() -> list[str]:
+    if os.environ.get("REFRESH_EXTRACT_CMD"):
+        return shlex.split(os.environ["REFRESH_EXTRACT_CMD"])
+    return [sys.executable, "generate_mock_lake.py"]
+
+
+def read_status(directory: Path) -> dict:
+    try:
+        return json.loads((directory / STATUS).read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def write_status(directory: Path, **fields) -> dict:
+    status = read_status(directory) | fields
+    tmp = directory / f".{STATUS}.tmp"
+    tmp.write_text(json.dumps(status, indent=2) + "\n")
+    os.replace(tmp, directory / STATUS)
+    return status
+
+
+@contextmanager
+def refresh_lock(directory: Path):
+    with open(directory / LOCK, "w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RefreshError("another refresh is already running") from None
+        yield
+
+
+def _run(step: str, cmd: list[str], env: dict) -> None:
+    started = time.monotonic()
+    proc = subprocess.run(cmd, cwd=PROJECT_DIR, env=env, capture_output=True, text=True)
+    if proc.returncode != 0:
+        tail = "\n".join((proc.stdout + "\n" + proc.stderr).strip().splitlines()[-30:])
+        raise RefreshError(f"{step} failed (exit {proc.returncode}):\n{tail}")
+    out = proc.stdout.strip().splitlines() or proc.stderr.strip().splitlines()
+    last = next((line for line in reversed(out) if "Done. PASS=" in line), out[-1] if out else "").strip()
+    log(f"{step}: ok in {time.monotonic() - started:.1f}s  {last}")
+
+
+def validate(path: Path) -> dict[str, int]:
+    """Checkpoint the staging file (so no .wal is left behind) and check the marts."""
+    with closing(duckdb.connect(str(path))) as con:
+        con.execute("CHECKPOINT")
+        tables = {
+            r[0] for r in con.execute("SELECT table_name FROM duckdb_tables() WHERE schema_name = 'marts'").fetchall()
+        }
+        missing = [t for t in REQUIRED_MARTS if t not in tables]
+        if missing:
+            raise RefreshError(f"validation failed: marts missing {', '.join(missing)}")
+        rows = {t: con.execute(f"SELECT count(*) FROM marts.{t}").fetchone()[0] for t in REQUIRED_MARTS}
+    if rows["fact_sales"] == 0:
+        raise RefreshError("validation failed: marts.fact_sales is empty")
+    return rows
+
+
+def seed(directory: Path) -> bool:
+    """Copy REFRESH_SEED in when there is no live warehouse yet. Returns True if it did."""
+    source = os.environ.get("REFRESH_SEED")
+    live = directory / WAREHOUSE
+    if live.exists() or not source or not Path(source).exists():
+        return False
+    tmp = directory / f".{WAREHOUSE}.seed"
+    shutil.copyfile(source, tmp)
+    os.replace(tmp, live)
+    write_status(directory, seeded_at=_iso(_now()), seeded_from=source)
+    log(f"seeded {live} from {source}")
+    return True
+
+
+def refresh(directory: Path) -> dict:
+    """One full refresh. Raises RefreshError on failure, after recording it in the status file."""
+    directory.mkdir(parents=True, exist_ok=True)
+    started = _now()
+    with refresh_lock(directory):
+        staging_dir = directory / STAGING_DIR
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        staging_dir.mkdir()
+        staging = staging_dir / WAREHOUSE
+        env = os.environ | {"DUCKDB_PATH": str(staging), "DBT_USE_COLORS": "false"}
+        try:
+            # In the image data_lake/ is a symlink into /tmp (read-only root), so create its target.
+            (PROJECT_DIR / "data_lake").resolve().mkdir(parents=True, exist_ok=True)
+            _run("extract", _extract_cmd(), env)
+            _run("dbt build", _dbt_cmd(), env)
+            rows = validate(staging)
+            os.replace(staging, directory / WAREHOUSE)
+        except Exception as exc:  # noqa: BLE001  (any failure keeps the old warehouse live)
+            error = str(exc) if isinstance(exc, RefreshError) else f"{type(exc).__name__}: {exc}"
+            write_status(directory, last_attempt=_iso(started), ok=False, error=error[-4000:])
+            raise RefreshError(error) from exc
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        duration = round((_now() - started).total_seconds(), 1)
+        status = write_status(
+            directory, last_attempt=_iso(started), last_success=_iso(_now()), ok=True, error=None,
+            duration_s=duration, rows=rows, extract=shlex.join(_extract_cmd()),
+        )
+    log(f"refreshed {directory / WAREHOUSE} in {duration}s: {rows}")
+    return status
+
+
+def seconds_until_next(every_min: int, now: float | None = None) -> float:
+    period = every_min * 60
+    now = time.time() if now is None else now
+    return period - (now % period)
+
+
+def loop(directory: Path, every_min: int) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    write_status(directory, started_at=_iso(_now()))
+    seed(directory)
+    while True:
+        try:
+            refresh(directory)
+        except RefreshError as exc:
+            log(f"refresh FAILED, previous warehouse stays live: {exc}")
+        wait = seconds_until_next(every_min)
+        log(f"next refresh in {wait / 60:.0f} min")
+        time.sleep(wait)
+
+
+def healthcheck(directory: Path, stale_hours: float, now: datetime | None = None) -> tuple[bool, str]:
+    if not (directory / WAREHOUSE).exists():
+        return False, "no warehouse yet"
+    status = read_status(directory)
+    # Before the first success, count from container start so a slow first build is not "stale".
+    reference = _parse(status.get("last_success")) or _parse(status.get("started_at"))
+    if reference is None:
+        return False, "no refresh status"
+    age_h = ((now or _now()) - reference).total_seconds() / 3600
+    if age_h > stale_hours:
+        return False, f"last success {age_h:.1f} h ago (limit {stale_hours} h)"
+    return True, f"ok, last success {status.get('last_success') or 'pending'}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--once", action="store_true")
+    mode.add_argument("--loop", action="store_true")
+    mode.add_argument("--healthcheck", action="store_true")
+    args = parser.parse_args(argv)
+    directory = data_dir()
+
+    if args.healthcheck:
+        ok, message = healthcheck(directory, float(os.environ.get("REFRESH_STALE_HOURS", "3")))
+        print(message)
+        return 0 if ok else 1
+    if args.loop:
+        loop(directory, int(os.environ.get("REFRESH_EVERY_MIN", "60")))
+        return 0
+    try:
+        refresh(directory)
+    except RefreshError as exc:
+        log(f"refresh FAILED: {exc}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
+**`tests/test_refresh_warehouse.py`**
+
+```python
+"""Tests for scripts/refresh_warehouse.py (the hosted dashboard's hourly refresh).
+
+The extract and dbt steps are replaced by tiny fake commands, so these tests need no dbt build.
+"""
+
+import json
+import shlex
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import duckdb
+import pytest
+
+PROJECT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT / "scripts"))
+import refresh_warehouse as rw  # noqa: E402
+
+FAKE_DBT = """
+import os, sys, duckdb
+rows = int(sys.argv[1])
+con = duckdb.connect(os.environ["DUCKDB_PATH"])
+con.execute("CREATE SCHEMA marts")
+for t in ("fact_sales_target", "dim_date", "dim_sales_rep", "dim_course"):
+    con.execute(f"CREATE TABLE marts.{t} AS SELECT 1 AS x")
+con.execute(f"CREATE TABLE marts.fact_sales AS SELECT range AS x FROM range({rows})")
+con.close()
+print("Done. PASS=1 WARN=0 ERROR=0 SKIP=0 TOTAL=1")
+"""
+
+
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    script = tmp_path / "fake_dbt.py"
+    script.write_text(FAKE_DBT)
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("REFRESH_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("REFRESH_EXTRACT_CMD", shlex.join([sys.executable, "-c", "print('extracted')"]))
+
+    def set_dbt(rows=3, fail=False):
+        cmd = [sys.executable, "-c", "import sys; print('boom', file=sys.stderr); sys.exit(2)"] if fail \
+            else [sys.executable, str(script), str(rows)]
+        monkeypatch.setenv("REFRESH_DBT_CMD", shlex.join(cmd))
+
+    set_dbt()
+    return data_dir, set_dbt
+
+
+def fact_rows(path: Path) -> int:
+    with duckdb.connect(str(path), read_only=True) as con:
+        return con.execute("SELECT count(*) FROM marts.fact_sales").fetchone()[0]
+
+
+def test_refresh_swaps_in_new_warehouse_and_records_status(env):
+    data_dir, set_dbt = env
+    assert rw.main(["--once"]) == 0
+    assert fact_rows(data_dir / "warehouse.duckdb") == 3
+    status = json.loads((data_dir / "refresh_status.json").read_text())
+    assert status["ok"] is True and status["error"] is None and status["rows"]["fact_sales"] == 3
+    assert status["last_success"].endswith("Z")
+    # No staging leftovers and no WAL beside the live file
+    assert sorted(p.name for p in data_dir.iterdir()) == [".refresh.lock", "refresh_status.json", "warehouse.duckdb"]
+
+    set_dbt(rows=5)
+    assert rw.main(["--once"]) == 0
+    assert fact_rows(data_dir / "warehouse.duckdb") == 5
+
+
+def test_failed_build_keeps_previous_warehouse(env):
+    data_dir, set_dbt = env
+    assert rw.main(["--once"]) == 0
+    first_success = json.loads((data_dir / "refresh_status.json").read_text())["last_success"]
+
+    set_dbt(fail=True)
+    assert rw.main(["--once"]) == 1
+    assert fact_rows(data_dir / "warehouse.duckdb") == 3
+    status = json.loads((data_dir / "refresh_status.json").read_text())
+    assert status["ok"] is False and "dbt build failed (exit 2)" in status["error"] and "boom" in status["error"]
+    assert status["last_success"] == first_success
+    assert not (data_dir / ".staging").exists()
+
+
+def test_empty_fact_table_is_rejected(env):
+    data_dir, set_dbt = env
+    set_dbt(rows=0)
+    assert rw.main(["--once"]) == 1
+    assert not (data_dir / "warehouse.duckdb").exists()
+    assert "fact_sales is empty" in json.loads((data_dir / "refresh_status.json").read_text())["error"]
+
+
+def test_concurrent_refresh_is_refused(env):
+    data_dir, _ = env
+    data_dir.mkdir()
+    with rw.refresh_lock(data_dir):
+        with pytest.raises(rw.RefreshError, match="already running"):
+            rw.refresh(data_dir)
+
+
+def test_seed_only_when_no_live_warehouse(env, tmp_path, monkeypatch):
+    data_dir, _ = env
+    data_dir.mkdir()
+    seed_file = tmp_path / "seed.duckdb"
+    seed_file.write_bytes(b"seed")
+    monkeypatch.setenv("REFRESH_SEED", str(seed_file))
+    assert rw.seed(data_dir) is True
+    assert (data_dir / "warehouse.duckdb").read_bytes() == b"seed"
+    assert rw.seed(data_dir) is False  # never overwrites live data
+
+
+def test_healthcheck(env):
+    data_dir, _ = env
+    data_dir.mkdir()
+    now = datetime(2026, 12, 2, 5, 0, tzinfo=timezone.utc)
+    assert rw.healthcheck(data_dir, 3, now) == (False, "no warehouse yet")
+
+    (data_dir / "warehouse.duckdb").write_bytes(b"x")
+    rw.write_status(data_dir, started_at=rw._iso(now - timedelta(minutes=5)))
+    assert rw.healthcheck(data_dir, 3, now)[0] is True  # first build still running: not stale
+
+    rw.write_status(data_dir, last_success=rw._iso(now - timedelta(hours=2)))
+    assert rw.healthcheck(data_dir, 3, now)[0] is True
+    rw.write_status(data_dir, last_success=rw._iso(now - timedelta(hours=4)))
+    ok, message = rw.healthcheck(data_dir, 3, now)
+    assert not ok and "4.0 h ago" in message
+
+
+def test_next_run_is_aligned_to_the_clock():
+    top_of_hour = datetime(2026, 12, 2, 1, 0, tzinfo=timezone.utc).timestamp()
+    assert rw.seconds_until_next(60, top_of_hour + 15 * 60) == 45 * 60
+    assert rw.seconds_until_next(60, top_of_hour) == 60 * 60
+```
+
 ### 11.3 Hosting (Docker + Cloudflare Tunnel + Cloudflare Access)
 
 ```text
 browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel container ─► dashboard:8501
+                                                                                     │ reads (read-only)
+refresher (every hour: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse`
 ```
+
+The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step is the mock generator for now; for real data, set `REFRESH_EXTRACT_CMD` to a command that fills `data_lake/`, and adjust the dbt sources if the files change.
 
 The hostname, server and tunnel ID below are this deployment's values (`agentic-dashboard.praponb.com`, `prapon@192.168.1.49`); replace them for your own. Order matters: **create the Access application before the DNS record**, so the hostname is never reachable without a login.
 
@@ -3812,7 +4265,7 @@ The hostname, server and tunnel ID below are this deployment's values (`agentic-
    cloudflared tunnel --config deploy/cloudflared/config.yml route dns <id> <hostname>
    ```
    Put the ID into `deploy/cloudflared/config.yml`. Keep the credentials file out of git. Always pass `--config` and the ID: if `~/.cloudflared/config.yml` names another tunnel, `route dns <name> <host>` routes to *that* tunnel.
-3. **Deploy:** `deploy/deploy.sh` copies the project to the server (no venv, data or secrets), sends the credentials file with mode 600, builds the image and starts both containers. Re-run it to update.
+3. **Deploy:** `deploy/deploy.sh` copies the project to the server (no venv, data or secrets), sends the credentials file with mode 600, builds the images and starts the three containers. Re-run it to update. To refresh outside the schedule: `docker compose exec refresher python scripts/refresh_warehouse.py --once`.
 
 **`Dockerfile.dashboard`**
 
@@ -3822,9 +4275,12 @@ The hostname, server and tunnel ID below are this deployment's values (`agentic-
 # Stage "warehouse" builds the data: it generates the mock data lake and runs `dbt build` on
 # the committed models, so the image build FAILS if any dbt test fails. dbt stays in this stage.
 # Stage "deps" installs only the `dashboard` dependency group (Streamlit + DuckDB, no dbt/MCP).
-# Stage "runtime" runs Streamlit as a non-root user with the built warehouse.duckdb (read-only).
+# Stage "refresher" rebuilds the warehouse every hour into a shared volume (hosted copy).
+# Stage "runtime" (the default target) runs Streamlit as a non-root user. On its own it reads the
+# warehouse.duckdb built into the image; deploy/docker-compose.yml points it at the volume instead.
 #
 #   docker build -f Dockerfile.dashboard -t agentic-dashboard .
+#   docker build -f Dockerfile.dashboard --target refresher -t agentic-dashboard-refresher .
 #   (normally via deploy/docker-compose.yml)
 
 FROM ghcr.io/astral-sh/uv:0.11.16 AS uv
@@ -3851,6 +4307,30 @@ RUN /opt/dbt-venv/bin/python generate_mock_lake.py \
  && DUCKDB_PATH=/app/warehouse.duckdb /opt/dbt-venv/bin/dbt build --profiles-dir . \
  && /opt/dbt-venv/bin/python -c "import duckdb; c = duckdb.connect('/app/warehouse.duckdb', read_only=True); \
 print('marts tables:', [r[0] for r in c.execute(\"select table_name from duckdb_tables() where schema_name = 'marts' order by 1\").fetchall()])"
+
+
+FROM warehouse AS refresher
+# Hourly refresh job (deploy/docker-compose.yml, service "refresher"): extract -> dbt build ->
+# validate -> atomic swap into the shared volume at /data. The warehouse built above is the seed
+# copied in when the volume is empty, so the dashboard has data from the first start.
+RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin refresher \
+ && mkdir /data && chown 10001:10001 /data \
+ && rm -rf /app/data_lake /app/target /app/logs \
+ && ln -s /tmp/data_lake /app/data_lake
+# ^ the root filesystem is read-only at run time, so the extract writes data_lake/ into /tmp
+COPY scripts/refresh_warehouse.py scripts/
+ENV PATH=/opt/dbt-venv/bin:$PATH \
+    HOME=/tmp \
+    TZ=Asia/Bangkok \
+    PYTHONDONTWRITEBYTECODE=1 \
+    DBT_TARGET_PATH=/tmp/dbt/target \
+    DBT_LOG_PATH=/tmp/dbt/logs \
+    REFRESH_DATA_DIR=/data \
+    REFRESH_SEED=/app/warehouse.duckdb
+USER 10001
+HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --start-interval=2s --retries=2 \
+  CMD ["python", "scripts/refresh_warehouse.py", "--healthcheck"]
+CMD ["python", "scripts/refresh_warehouse.py", "--loop"]
 
 
 FROM base AS deps
@@ -3911,17 +4391,45 @@ tests/
 name: agentic-dashboard
 
 # Sales dashboard at https://agentic-dashboard.praponb.com
-#   dashboard: Streamlit (image builds the warehouse with dbt; see ../Dockerfile.dashboard)
+#   refresher: rebuilds the warehouse every hour (extract -> dbt build -> validate -> atomic swap)
+#              into the `warehouse` volume; a failed run keeps the previous data live.
+#   dashboard: Streamlit, reads /data/warehouse.duckdb from that volume (read-only)
 #   tunnel:    dedicated Cloudflare Tunnel -> http://dashboard:8501 (no inbound ports needed)
 # Cloudflare Access (login) protects the hostname; the app itself has no row-level security.
 # Deploy from the Mac with deploy/deploy.sh. deploy/.env holds HOST_UID/HOST_GID (written by it).
+# Refresh now:  docker compose exec refresher python scripts/refresh_warehouse.py --once
+# The data source is the mock generator for now; set REFRESH_EXTRACT_CMD for a real one.
 
 services:
+  refresher:
+    build:
+      context: ..
+      dockerfile: Dockerfile.dashboard
+      target: refresher
+    image: agentic-dashboard-refresher:latest
+    environment:
+      REFRESH_EVERY_MIN: "60"     # on the hour
+      REFRESH_STALE_HOURS: "3"    # healthcheck turns unhealthy after 3 h without a success
+    volumes:
+      - warehouse:/data
+    read_only: true
+    tmpfs:
+      - /tmp                      # dbt target/logs and data_lake/ (extract output, rebuilt every run)
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
   dashboard:
     build:
       context: ..
       dockerfile: Dockerfile.dashboard
+      target: runtime
     image: agentic-dashboard:latest
+    environment:
+      DASHBOARD_DUCKDB_PATH: /data/warehouse.duckdb
+    volumes:
+      - warehouse:/data:ro
     ports:
       - "127.0.0.1:8502:8501"   # on-server checks only (8501 is used by another app)
     read_only: true
@@ -3930,6 +4438,9 @@ services:
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
+    depends_on:
+      refresher:
+        condition: service_healthy
     restart: unless-stopped
 
   tunnel:
@@ -3946,6 +4457,9 @@ services:
       dashboard:
         condition: service_healthy
     restart: unless-stopped
+
+volumes:
+  warehouse:   # warehouse.duckdb + refresh_status.json; survives redeploys
 ```
 
 **`deploy/cloudflared/config.yml`**
@@ -3976,7 +4490,8 @@ ingress:
 #
 # Copies the project (no local data, venv or secrets) to ~/agentic-dashboard on the server,
 # sends the tunnel credentials file with mode 600, then builds and starts the containers.
-# The image build runs `dbt build`, so a failing dbt test stops the deploy.
+# The image build runs `dbt build`, so a failing dbt test stops the deploy. The data lives in the
+# `warehouse` volume and survives deploys; the refresher container rebuilds it every hour.
 set -euo pipefail
 
 HOST="${DEPLOY_HOST:-prapon@192.168.1.49}"
@@ -4004,17 +4519,18 @@ echo "==> Building and starting containers (runs dbt build; first run takes a fe
 ssh "$HOST" "cd $REMOTE_DIR/deploy \
   && printf 'HOST_UID=%s\nHOST_GID=%s\n' \"\$(id -u)\" \"\$(id -g)\" > .env \
   && docker compose up -d --build --remove-orphans \
-  && for i in \$(seq 1 30); do \
+  && for i in \$(seq 1 60); do \
        [ \"\$(docker inspect -f '{{.State.Health.Status}}' agentic-dashboard-dashboard-1 2>/dev/null)\" = healthy ] && break; sleep 2; \
      done \
+  && docker compose logs --no-log-prefix --tail 5 refresher \
   && docker compose ps --format '{{.Service}}: {{.State}} {{.Status}}' \
   && echo -n 'health: ' && curl -s http://127.0.0.1:8502/_stcore/health && echo"
 ```
 
 **Checks after deploy:**
-- On the server: `docker compose ps` shows the dashboard as `healthy`; `curl -s 127.0.0.1:8502/_stcore/health` prints `ok`; `docker compose logs tunnel` shows 4 *Registered tunnel connection* lines.
+- On the server: `docker compose ps` shows the refresher and the dashboard as `healthy`; `docker compose logs refresher` shows `refreshed /data/warehouse.duckdb`; `curl -s 127.0.0.1:8502/_stcore/health` prints `ok`; `docker compose logs tunnel` shows 4 *Registered tunnel connection* lines.
 - Without a login, `curl -sI https://<hostname>/_stcore/health` returns `302` to `<team>.cloudflareaccess.com`, never `ok`.
-- After logging in, the page shows the Section 10 step 8 figures.
+- After logging in, the page shows the Section 10 step 8 figures and, under the title, *Data refreshed HH:MM Bangkok time (hourly).*
 
 ---
 
@@ -4032,4 +4548,4 @@ ssh "$HOST" "cd $REMOTE_DIR/deploy \
 - **Direct Postgres access bypasses RLS:** Postgres is published on `127.0.0.1:5432` for the publish script. Anyone using that port reads all rows.
 - **Enterprise stack tested on one machine:** Docker 29.9.3 on macOS (arm64). Re-run `check_enterprise_stack.py` after upgrading image tags.
 - **Dashboard has no RLS:** the Section 11 page shows every row to whoever can open it. Its only protection when hosted is the Cloudflare Access login.
-- **Hosted dashboard data is rebuilt per deploy:** the image builds the mock lake and warehouse at build time, so the hosted page changes only when `deploy/deploy.sh` runs. Pointing it at real data needs a volume with a warehouse file and a refresh schedule instead.
+- **Hosted dashboard still uses mock data:** the hourly refresh and its volume are in place, but the extract step is the mock generator. Real data needs a `REFRESH_EXTRACT_CMD` for the source, and possibly matching dbt sources.
