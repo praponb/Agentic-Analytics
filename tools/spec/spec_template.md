@@ -470,7 +470,7 @@ Metabase setup (idempotent, standard library only; run by the `metabase-setup` s
 ```text
 browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel ─┬─► dashboard:8501   agentic-dashboard
                                                                      ├─► metabase:3000    agentic-metabase
-                                                                     └─► cube:4000        agentic-cube (Playground)
+                                                                     └─► cube:4000        agentic-cube (API only)
 source Postgres ─► refresher (every 15 min: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse` ─► dashboard
                                    └─► publish marts ─► analytics-postgres ─► cube (RLS) ─► metabase (SQL API: admin / rep01)
 ```
@@ -484,7 +484,7 @@ The data lives in the `warehouse` volume, so it survives redeploys. On first sta
   2. Run `docker compose exec refresher python scripts/extract_postgres.py --inspect`.
   3. Adapt `scripts/postgres_mapping.sql`.
   4. Remove the `demo-postgres` and `demo-feeder` services and the refresher's `depends_on`, then deploy.
-- **Metabase and Cube:** `analytics-postgres` holds the published marts (database `warehouse`, owner `marts_writer`, read by `cube_reader`) and Metabase's settings (`metabase_app`, owner `metabase`); it has no host port. Cube runs in dev mode so its Playground is available at `agentic-cube`, behind Cloudflare Access; its SQL API (`cube:15432`) is reachable only inside the Compose network. `metabase-setup` creates the admin (`admin@praponb.com`) and Boonsom (`boonsom@praponb.com`) accounts, both Cube connections, the group, permissions, two collections and two starter dashboards with the same nine questions, then checks Boonsom's restrictions. Their secrets live in `deploy/analytics.env` on the server (mode 600; `deploy.sh` adds any missing key with a random value and never changes an existing one). Read a Metabase password on the server with `grep MB_ADMIN_PASSWORD ~/agentic-dashboard/deploy/analytics.env`.
+- **Metabase and Cube:** `analytics-postgres` holds the published marts (database `warehouse`, owner `marts_writer`, read by `cube_reader`) and Metabase's settings (`metabase_app`, owner `metabase`); it has no host port. Cube runs in production mode (`CUBEJS_DEV_MODE=false`, no Playground; `agentic-cube` reaches only its API, which needs a signed JWT, behind Cloudflare Access); its SQL API (`cube:15432`) is reachable only inside the Compose network. `metabase-setup` creates the admin (`MB_ADMIN_EMAIL` in `analytics.env`, default `admin@praponb.com`) and Boonsom (`boonsom@praponb.com`) accounts, both Cube connections, the group, permissions, two collections and two starter dashboards with the same nine questions, then checks Boonsom's restrictions. Their secrets live in `deploy/analytics.env` on the server (mode 600; `deploy.sh` adds any missing key with a random value and never changes an existing one). Read a Metabase password on the server with `grep MB_ADMIN_PASSWORD ~/agentic-dashboard/deploy/analytics.env`.
 - **Date range:** `dim_date` covers fiscal years FY2020–FY2035 (1 October 2019 to 30 September 2035). Sales outside that range fail the `fact_sales` → `dim_date` relationships test, so the refresh stops instead of silently dropping rows.
 
 <<PFILE:deploy/demo-postgres/01_schema.sql:sql>>

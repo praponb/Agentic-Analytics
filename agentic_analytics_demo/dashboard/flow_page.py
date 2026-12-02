@@ -19,7 +19,7 @@ import source  # noqa: E402
 
 BLUE = "#3987e5"
 METABASE_URL = os.environ.get("METABASE_URL")
-CUBE_PLAYGROUND_URL = os.environ.get("CUBE_PLAYGROUND_URL")
+ADMIN_EMAIL = os.environ.get("MB_ADMIN_EMAIL", "admin@praponb.com")
 METABASE_INTERNAL = os.environ.get("METABASE_INTERNAL_URL")
 
 st.title("Data flow & BI tools")
@@ -117,7 +117,7 @@ with t1:
     st.subheader("Metabase")
     st.markdown(
         "Dashboards and point-and-click questions, reading **through Cube**. Two logins show row-level security:\n"
-        "- `admin@praponb.com`: every rep (collection *Sales: all reps*)\n"
+        f"- `{ADMIN_EMAIL}`: every rep (collection *Sales: all reps*)\n"
         "- `boonsom@praponb.com`: Boonsom's rows only (collection *Boonsom (REP01)*), enforced by Cube\n\n"
         "The passwords are kept on the server in `deploy/analytics.env` (`MB_ADMIN_PASSWORD`, `MB_REP01_PASSWORD`)."
     )
@@ -128,11 +128,9 @@ with t2:
     st.markdown(
         "The semantic layer: measures such as *total revenue* and *order count* are defined once "
         "(docker/cube_schema/model/sales.yml) and row-level security is applied to every query "
-        "(cube.js). The **Playground** lets you build a query, see the SQL Cube generates, and try a "
-        "security context such as `{\"rep_id\": \"REP01\"}`."
+        "(cube.js). It runs in **production mode**: there is no Playground, and every query must carry "
+        "a signed security context. Metabase and the comparison below go through it."
     )
-    if CUBE_PLAYGROUND_URL:
-        st.link_button("Open Cube Playground", CUBE_PLAYGROUND_URL, icon=":material/open_in_new:")
 
 # ---- Row-level security, live ------------------------------------------------------------------
 st.header("Row-level security, live")

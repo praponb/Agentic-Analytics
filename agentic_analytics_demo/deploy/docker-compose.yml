@@ -7,7 +7,7 @@ name: agentic-dashboard
 #   dashboard: Streamlit, reads /data/warehouse.duckdb from that volume (read-only); its "Source
 #              database" page reads the source read-only with the refresher's login (source.env)
 #   analytics-postgres: published marts (db `warehouse`) + Metabase's settings (db `metabase_app`)
-#   cube:      semantic layer + row-level security (docker/cube_schema), Playground at agentic-cube
+#   cube:      semantic layer + row-level security (docker/cube_schema); production mode, no Playground
 #   metabase:  BI tool at agentic-metabase, reading through Cube's SQL API; metabase-setup creates
 #              the accounts, connections, permissions and starter dashboards (idempotent)
 #   tunnel:    dedicated Cloudflare Tunnel for the three hostnames (no inbound ports needed)
@@ -131,7 +131,7 @@ services:
       CUBEJS_API_SECRET: ${CUBEJS_API_SECRET:?run deploy/deploy.sh}   # signs the RLS comparison queries
       METABASE_URL: https://agentic-metabase.praponb.com
       METABASE_INTERNAL_URL: http://metabase:3000   # health check only
-      CUBE_PLAYGROUND_URL: https://agentic-cube.praponb.com
+      MB_ADMIN_EMAIL: ${MB_ADMIN_EMAIL:-admin@praponb.com}   # shown on the Data flow page
     volumes:
       - warehouse:/data:ro
     ports:
@@ -183,12 +183,13 @@ services:
 
   cube:
     # Semantic layer over the published marts, with row-level security (docker/cube_schema/cube.js).
-    # https://agentic-cube.praponb.com = Developer Playground (dev mode, behind Cloudflare Access).
+    # Production mode: no Developer Playground, and every REST request needs a JWT signed with
+    # CUBEJS_API_SECRET. https://agentic-cube.praponb.com reaches only that API (behind Cloudflare Access).
     # SQL API on cube:15432 inside this network only: Metabase connects as `admin` (all rows)
     # and as `rep01` (Boonsom's rows only).
     image: cubejs/cube:v1.8.32
     environment:
-      CUBEJS_DEV_MODE: "true"
+      CUBEJS_DEV_MODE: "false"
       CUBEJS_DB_TYPE: postgres
       CUBEJS_DB_HOST: analytics-postgres
       CUBEJS_DB_PORT: "5432"
@@ -259,6 +260,7 @@ services:
     command: ["python", "scripts/setup_metabase.py"]
     environment:
       MB_URL: http://metabase:3000
+      MB_ADMIN_EMAIL: ${MB_ADMIN_EMAIL:-admin@praponb.com}   # set in deploy/analytics.env to change it
       MB_ADMIN_PASSWORD: ${MB_ADMIN_PASSWORD:?run deploy/deploy.sh}
       MB_REP01_PASSWORD: ${MB_REP01_PASSWORD:?run deploy/deploy.sh}
       CUBE_SQL_ADMIN_PASSWORD: ${CUBE_SQL_ADMIN_PASSWORD:?run deploy/deploy.sh}

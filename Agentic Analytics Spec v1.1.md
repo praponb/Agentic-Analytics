@@ -4439,7 +4439,7 @@ import source  # noqa: E402
 
 BLUE = "#3987e5"
 METABASE_URL = os.environ.get("METABASE_URL")
-CUBE_PLAYGROUND_URL = os.environ.get("CUBE_PLAYGROUND_URL")
+ADMIN_EMAIL = os.environ.get("MB_ADMIN_EMAIL", "admin@praponb.com")
 METABASE_INTERNAL = os.environ.get("METABASE_INTERNAL_URL")
 
 st.title("Data flow & BI tools")
@@ -4537,7 +4537,7 @@ with t1:
     st.subheader("Metabase")
     st.markdown(
         "Dashboards and point-and-click questions, reading **through Cube**. Two logins show row-level security:\n"
-        "- `admin@praponb.com`: every rep (collection *Sales: all reps*)\n"
+        f"- `{ADMIN_EMAIL}`: every rep (collection *Sales: all reps*)\n"
         "- `boonsom@praponb.com`: Boonsom's rows only (collection *Boonsom (REP01)*), enforced by Cube\n\n"
         "The passwords are kept on the server in `deploy/analytics.env` (`MB_ADMIN_PASSWORD`, `MB_REP01_PASSWORD`)."
     )
@@ -4548,11 +4548,9 @@ with t2:
     st.markdown(
         "The semantic layer: measures such as *total revenue* and *order count* are defined once "
         "(docker/cube_schema/model/sales.yml) and row-level security is applied to every query "
-        "(cube.js). The **Playground** lets you build a query, see the SQL Cube generates, and try a "
-        "security context such as `{\"rep_id\": \"REP01\"}`."
+        "(cube.js). It runs in **production mode**: there is no Playground, and every query must carry "
+        "a signed security context. Metabase and the comparison below go through it."
     )
-    if CUBE_PLAYGROUND_URL:
-        st.link_button("Open Cube Playground", CUBE_PLAYGROUND_URL, icon=":material/open_in_new:")
 
 # ---- Row-level security, live ------------------------------------------------------------------
 st.header("Row-level security, live")
@@ -6125,7 +6123,7 @@ if __name__ == "__main__":
 ```text
 browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel ─┬─► dashboard:8501   agentic-dashboard
                                                                      ├─► metabase:3000    agentic-metabase
-                                                                     └─► cube:4000        agentic-cube (Playground)
+                                                                     └─► cube:4000        agentic-cube (API only)
 source Postgres ─► refresher (every 15 min: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse` ─► dashboard
                                    └─► publish marts ─► analytics-postgres ─► cube (RLS) ─► metabase (SQL API: admin / rep01)
 ```
@@ -6139,7 +6137,7 @@ The data lives in the `warehouse` volume, so it survives redeploys. On first sta
   2. Run `docker compose exec refresher python scripts/extract_postgres.py --inspect`.
   3. Adapt `scripts/postgres_mapping.sql`.
   4. Remove the `demo-postgres` and `demo-feeder` services and the refresher's `depends_on`, then deploy.
-- **Metabase and Cube:** `analytics-postgres` holds the published marts (database `warehouse`, owner `marts_writer`, read by `cube_reader`) and Metabase's settings (`metabase_app`, owner `metabase`); it has no host port. Cube runs in dev mode so its Playground is available at `agentic-cube`, behind Cloudflare Access; its SQL API (`cube:15432`) is reachable only inside the Compose network. `metabase-setup` creates the admin (`admin@praponb.com`) and Boonsom (`boonsom@praponb.com`) accounts, both Cube connections, the group, permissions, two collections and two starter dashboards with the same nine questions, then checks Boonsom's restrictions. Their secrets live in `deploy/analytics.env` on the server (mode 600; `deploy.sh` adds any missing key with a random value and never changes an existing one). Read a Metabase password on the server with `grep MB_ADMIN_PASSWORD ~/agentic-dashboard/deploy/analytics.env`.
+- **Metabase and Cube:** `analytics-postgres` holds the published marts (database `warehouse`, owner `marts_writer`, read by `cube_reader`) and Metabase's settings (`metabase_app`, owner `metabase`); it has no host port. Cube runs in production mode (`CUBEJS_DEV_MODE=false`, no Playground; `agentic-cube` reaches only its API, which needs a signed JWT, behind Cloudflare Access); its SQL API (`cube:15432`) is reachable only inside the Compose network. `metabase-setup` creates the admin (`MB_ADMIN_EMAIL` in `analytics.env`, default `admin@praponb.com`) and Boonsom (`boonsom@praponb.com`) accounts, both Cube connections, the group, permissions, two collections and two starter dashboards with the same nine questions, then checks Boonsom's restrictions. Their secrets live in `deploy/analytics.env` on the server (mode 600; `deploy.sh` adds any missing key with a random value and never changes an existing one). Read a Metabase password on the server with `grep MB_ADMIN_PASSWORD ~/agentic-dashboard/deploy/analytics.env`.
 - **Date range:** `dim_date` covers fiscal years FY2020–FY2035 (1 October 2019 to 30 September 2035). Sales outside that range fail the `fact_sales` → `dim_date` relationships test, so the refresh stops instead of silently dropping rows.
 
 **`deploy/demo-postgres/01_schema.sql`**
@@ -6644,7 +6642,7 @@ name: agentic-dashboard
 #   dashboard: Streamlit, reads /data/warehouse.duckdb from that volume (read-only); its "Source
 #              database" page reads the source read-only with the refresher's login (source.env)
 #   analytics-postgres: published marts (db `warehouse`) + Metabase's settings (db `metabase_app`)
-#   cube:      semantic layer + row-level security (docker/cube_schema), Playground at agentic-cube
+#   cube:      semantic layer + row-level security (docker/cube_schema); production mode, no Playground
 #   metabase:  BI tool at agentic-metabase, reading through Cube's SQL API; metabase-setup creates
 #              the accounts, connections, permissions and starter dashboards (idempotent)
 #   tunnel:    dedicated Cloudflare Tunnel for the three hostnames (no inbound ports needed)
@@ -6768,7 +6766,7 @@ services:
       CUBEJS_API_SECRET: ${CUBEJS_API_SECRET:?run deploy/deploy.sh}   # signs the RLS comparison queries
       METABASE_URL: https://agentic-metabase.praponb.com
       METABASE_INTERNAL_URL: http://metabase:3000   # health check only
-      CUBE_PLAYGROUND_URL: https://agentic-cube.praponb.com
+      MB_ADMIN_EMAIL: ${MB_ADMIN_EMAIL:-admin@praponb.com}   # shown on the Data flow page
     volumes:
       - warehouse:/data:ro
     ports:
@@ -6820,12 +6818,13 @@ services:
 
   cube:
     # Semantic layer over the published marts, with row-level security (docker/cube_schema/cube.js).
-    # https://agentic-cube.praponb.com = Developer Playground (dev mode, behind Cloudflare Access).
+    # Production mode: no Developer Playground, and every REST request needs a JWT signed with
+    # CUBEJS_API_SECRET. https://agentic-cube.praponb.com reaches only that API (behind Cloudflare Access).
     # SQL API on cube:15432 inside this network only: Metabase connects as `admin` (all rows)
     # and as `rep01` (Boonsom's rows only).
     image: cubejs/cube:v1.8.32
     environment:
-      CUBEJS_DEV_MODE: "true"
+      CUBEJS_DEV_MODE: "false"
       CUBEJS_DB_TYPE: postgres
       CUBEJS_DB_HOST: analytics-postgres
       CUBEJS_DB_PORT: "5432"
@@ -6896,6 +6895,7 @@ services:
     command: ["python", "scripts/setup_metabase.py"]
     environment:
       MB_URL: http://metabase:3000
+      MB_ADMIN_EMAIL: ${MB_ADMIN_EMAIL:-admin@praponb.com}   # set in deploy/analytics.env to change it
       MB_ADMIN_PASSWORD: ${MB_ADMIN_PASSWORD:?run deploy/deploy.sh}
       MB_REP01_PASSWORD: ${MB_REP01_PASSWORD:?run deploy/deploy.sh}
       CUBE_SQL_ADMIN_PASSWORD: ${CUBE_SQL_ADMIN_PASSWORD:?run deploy/deploy.sh}
