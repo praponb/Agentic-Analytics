@@ -10,8 +10,8 @@ name: agentic-dashboard
 #   cube:      semantic layer + row-level security (docker/cube_schema); production mode, no Playground
 #   metabase:  BI tool at agentic-metabase, reading through Cube's SQL API; metabase-setup creates
 #              the accounts, connections, permissions and starter dashboards (idempotent)
-#   tunnel:    dedicated Cloudflare Tunnel for the three hostnames (no inbound ports needed)
-# Cloudflare Access ("Owner only") protects all three hostnames.
+#   tunnel:    dedicated Cloudflare Tunnel for the two hostnames (no inbound ports needed)
+# Cloudflare Access ("Owner only") protects both hostnames.
 # Deploy from the Mac with deploy/deploy.sh. It writes deploy/.env = HOST_UID/HOST_GID + the
 # secrets in deploy/analytics.env (created once on the server, mode 600, never in git).
 # Refresh now:  docker compose exec refresher python scripts/refresh_warehouse.py --once
@@ -184,7 +184,7 @@ services:
   cube:
     # Semantic layer over the published marts, with row-level security (docker/cube_schema/cube.js).
     # Production mode: no Developer Playground, and every REST request needs a JWT signed with
-    # CUBEJS_API_SECRET. https://agentic-cube.praponb.com reaches only that API (behind Cloudflare Access).
+    # CUBEJS_API_SECRET. Not published through the tunnel: reachable only inside this network.
     # SQL API on cube:15432 inside this network only: Metabase connects as `admin` (all rows)
     # and as `rep01` (Boonsom's rows only).
     image: cubejs/cube:v1.8.32
