@@ -8,7 +8,8 @@ name: agentic-dashboard
 # Cloudflare Access (login) protects the hostname; the app itself has no row-level security.
 # Deploy from the Mac with deploy/deploy.sh. deploy/.env holds HOST_UID/HOST_GID (written by it).
 # Refresh now:  docker compose exec refresher python scripts/refresh_warehouse.py --once
-# The data source is the mock generator for now; set REFRESH_EXTRACT_CMD for a real one.
+# The data source is the mock generator for now. Inspect the Postgres source (read-only):
+#   docker compose exec refresher python scripts/extract_postgres.py --inspect
 
 services:
   refresher:
@@ -17,6 +18,9 @@ services:
       dockerfile: Dockerfile.dashboard
       target: refresher
     image: agentic-dashboard-refresher:latest
+    env_file:
+      - path: source.env          # Postgres login (PGHOST, PGUSER, PGPASSWORD…); server only, mode 600
+        required: false
     environment:
       REFRESH_EVERY_MIN: "60"     # on the hour
       REFRESH_STALE_HOURS: "3"    # healthcheck turns unhealthy after 3 h without a success

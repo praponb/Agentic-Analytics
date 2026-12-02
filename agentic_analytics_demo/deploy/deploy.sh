@@ -6,6 +6,7 @@
 #
 # Copies the project (no local data, venv or secrets) to ~/agentic-dashboard on the server,
 # sends the tunnel credentials file with mode 600, then builds and starts the containers.
+# deploy/source.env (Postgres login for the refresher) exists only on the server and is never copied or deleted.
 # The image build runs `dbt build`, so a failing dbt test stops the deploy. The data lives in the
 # `warehouse` volume and survives deploys; the refresher container rebuilds it every hour.
 set -euo pipefail
@@ -25,7 +26,7 @@ rsync -az --delete \
   --exclude .venv/ --exclude '__pycache__/' --exclude .pytest_cache/ --exclude target/ \
   --exclude logs/ --exclude dbt_packages/ --exclude data_lake/ --exclude 'warehouse.duckdb*' \
   --exclude .env --exclude docker/.env --exclude .mcp.json --exclude .user.yml \
-  --exclude 'deploy/.env' --exclude 'deploy/cloudflared/*.json' \
+  --exclude 'deploy/.env' --exclude 'deploy/source.env' --exclude 'deploy/cloudflared/*.json' \
   "$PROJECT/" "$HOST:$REMOTE_DIR/"
 
 echo "==> Sending tunnel credentials (mode 600)"

@@ -422,6 +422,12 @@ The hourly refresh job (hosted copy, Section 11.3) and its tests. The tests repl
 
 <<PFILE:tests/test_refresh_warehouse.py:python>>
 
+The PostgreSQL extract (for real data). It attaches the source **read-only** through libpq's `PG*` variables, so no password is ever put in a connection string. It runs a mapping file (`scripts/postgres_mapping.sql`, specific to each deployment) that must create the views `sales` and `targets`. It then writes the same two files as the mock generator, so dbt and the dashboard don't change. `--inspect` lists the source's tables and columns, never row values. The tests use a DuckDB file in place of Postgres:
+
+<<PFILE:scripts/extract_postgres.py:python>>
+
+<<PFILE:tests/test_extract_postgres.py:python>>
+
 ### 11.3 Hosting (Docker + Cloudflare Tunnel + Cloudflare Access)
 
 ```text
@@ -430,7 +436,12 @@ browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel 
 refresher (every hour: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse`
 ```
 
-The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step is the mock generator for now; for real data, set `REFRESH_EXTRACT_CMD` to a command that fills `data_lake/`, and adjust the dbt sources if the files change.
+The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step is the mock generator for now. To switch to PostgreSQL:
+1. On the server, create `deploy/source.env` with mode 600 and a read-only user: `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`. `deploy.sh` never copies or deletes this file, and git ignores it.
+2. Run `docker compose exec refresher python scripts/extract_postgres.py --inspect`, then write `scripts/postgres_mapping.sql`.
+3. Set `REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py` on the refresher, then deploy.
+
+`dim_date` covers 2025–2027; widen it if the source has older or later sales.
 
 The hostname, server and tunnel ID below are this deployment's values (`agentic-dashboard.praponb.com`, `prapon@192.168.1.49`); replace them for your own. Order matters: **create the Access application before the DNS record**, so the hostname is never reachable without a login.
 
@@ -474,4 +485,4 @@ The hostname, server and tunnel ID below are this deployment's values (`agentic-
 - **Direct Postgres access bypasses RLS:** Postgres is published on `127.0.0.1:5432` for the publish script. Anyone using that port reads all rows.
 - **Enterprise stack tested on one machine:** Docker 29.9.3 on macOS (arm64). Re-run `check_enterprise_stack.py` after upgrading image tags.
 - **Dashboard has no RLS:** the Section 11 page shows every row to whoever can open it. Its only protection when hosted is the Cloudflare Access login.
-- **Hosted dashboard still uses mock data:** the hourly refresh and its volume are in place, but the extract step is the mock generator. Real data needs a `REFRESH_EXTRACT_CMD` for the source, and possibly matching dbt sources.
+- **Hosted dashboard still uses mock data:** the hourly refresh, its volume and the PostgreSQL extract are in place. Switching over needs the server's `deploy/source.env` and a deployment-specific `scripts/postgres_mapping.sql` (Section 11.3).

@@ -13,4 +13,5 @@ docker/.env
 docker/cube_schema/.cubestore/
 .user.yml
 deploy/.env
+deploy/source.env
 deploy/cloudflared/*.json

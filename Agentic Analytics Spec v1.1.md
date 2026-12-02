@@ -4246,6 +4246,275 @@ def test_next_run_is_aligned_to_the_clock():
     assert rw.seconds_until_next(60, top_of_hour) == 60 * 60
 ```
 
+The PostgreSQL extract (for real data). It attaches the source **read-only** through libpq's `PG*` variables, so no password is ever put in a connection string. It runs a mapping file (`scripts/postgres_mapping.sql`, specific to each deployment) that must create the views `sales` and `targets`. It then writes the same two files as the mock generator, so dbt and the dashboard don't change. `--inspect` lists the source's tables and columns, never row values. The tests use a DuckDB file in place of Postgres:
+
+**`scripts/extract_postgres.py`**
+
+```python
+"""Extract the hosted dashboard's source data from PostgreSQL into data_lake/.
+
+The refresher runs this as its extract step (REFRESH_EXTRACT_CMD), then runs dbt on the files it
+writes. They have the same names and columns as the mock lake, so dbt and the dashboard don't change:
+    data_lake/raw_sales_2026.parquet   one row per order line
+    data_lake/sales_targets.csv        annual target per rep and fiscal year
+
+    python scripts/extract_postgres.py --inspect   # read-only: schemas, tables, columns, row estimates
+    python scripts/extract_postgres.py             # run the mapping, check it, write data_lake/
+
+Connection: libpq's own variables PGHOST, PGPORT, PGDATABASE, PGUSER and PGPASSWORD (hosted: from
+deploy/source.env, mode 600, never in git), so no password is ever put in a connection string.
+The source is attached READ_ONLY. Use a read-only database user as well.
+
+The mapping (EXTRACT_MAPPING, default scripts/postgres_mapping.sql) is SQL run in DuckDB with the
+source attached as `src`. It must create the views `sales` and `targets` with the columns below.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import duckdb
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from publish_marts_to_postgres import _redact as _redact_dsn, _sql_str  # noqa: E402
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_MAPPING = Path(__file__).resolve().parent / "postgres_mapping.sql"
+# The empty connection string makes libpq read the PG* variables.
+DEFAULT_ATTACH = "ATTACH '' AS src (TYPE postgres, READ_ONLY)"
+
+SALES_COLUMNS = [
+    "Order ID", "sale_date", "rep_id", "rep_name", "region",
+    "course_name", "channel_type", "quantity", "unit_price", "amount",
+]
+TARGET_COLUMNS = ["rep_id", "rep_name", "fiscal_year", "annual_target"]
+
+
+class ExtractError(RuntimeError):
+    pass
+
+
+def redact(text: str) -> str:
+    text = _redact_dsn(text)
+    password = os.environ.get("PGPASSWORD")
+    return text.replace(password, "***") if password else text
+
+
+def connect() -> duckdb.DuckDBPyConnection:
+    """In-memory DuckDB with the source attached as `src`."""
+    ext_dir = os.environ.get("DUCKDB_EXTENSION_DIRECTORY")
+    con = duckdb.connect(":memory:", config={"extension_directory": ext_dir} if ext_dir else {})
+    attach = os.environ.get("EXTRACT_SOURCE_ATTACH", DEFAULT_ATTACH)
+    try:
+        if "TYPE postgres" in attach:
+            try:
+                con.execute("LOAD postgres")
+            except duckdb.Error:
+                con.execute("INSTALL postgres")  # local runs; the image has it built in
+                con.execute("LOAD postgres")
+        con.execute(attach)
+    except duckdb.Error as exc:
+        con.close()
+        # `from None`: a chained traceback could print connection details
+        raise ExtractError(f"could not attach the source: {redact(str(exc))}") from None
+    return con
+
+
+def inspect(con: duckdb.DuckDBPyConnection) -> str:
+    """Schema metadata only (no row values): every table and view with its columns."""
+    rows = con.execute(
+        """
+        SELECT schema_name, table_name, list(column_name || ' ' || data_type ORDER BY column_index)
+        FROM duckdb_columns()
+        WHERE database_name = 'src' AND schema_name NOT IN ('pg_catalog', 'information_schema')
+        GROUP BY ALL ORDER BY ALL
+        """
+    ).fetchall()
+    estimates = {}
+    try:  # Postgres planner estimates, so huge tables are not scanned
+        estimates = {
+            (s, t): n for s, t, n in con.execute(
+                """SELECT * FROM postgres_query('src', 'SELECT n.nspname::text, c.relname::text, c.reltuples::bigint
+                   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN (''r'', ''p'')')"""
+            ).fetchall()
+        }
+    except duckdb.Error:
+        pass
+    if not rows:
+        return "No tables visible to this user."
+    out = []
+    for schema, table, columns in rows:
+        n = estimates.get((schema, table))
+        size = f"~{n:,} rows" if n is not None and n >= 0 else "view or not analysed"
+        out.append(f"{schema}.{table}  ({size})\n    " + ", ".join(columns))
+    return "\n".join(out)
+
+
+def _check(con: duckdb.DuckDBPyConnection, view: str, expected: list[str]) -> int:
+    try:
+        columns = [r[0] for r in con.execute(f"DESCRIBE {view}").fetchall()]
+    except duckdb.CatalogException:
+        raise ExtractError(f"the mapping did not create the view `{view}`") from None
+    missing = [c for c in expected if c not in columns]
+    if missing:
+        raise ExtractError(f"view `{view}` is missing columns: {', '.join(missing)}")
+    count = con.execute(f"SELECT count(*) FROM {view}").fetchone()[0]
+    if count == 0:
+        raise ExtractError(f"view `{view}` returned no rows")
+    return count
+
+
+def extract(con: duckdb.DuckDBPyConnection, mapping: Path, lake_dir: Path) -> dict[str, int]:
+    if not mapping.exists():
+        raise ExtractError(f"{mapping.name} not found: write the mapping first (see --inspect)")
+    try:
+        con.execute(mapping.read_text())
+        counts = {"sales": _check(con, "sales", SALES_COLUMNS), "targets": _check(con, "targets", TARGET_COLUMNS)}
+        lake_dir.mkdir(parents=True, exist_ok=True)
+        sales_cols = ", ".join(f'"{c}"' for c in SALES_COLUMNS)
+        con.execute(
+            f"COPY (SELECT {sales_cols} FROM sales) TO {_sql_str(str(lake_dir / 'raw_sales_2026.parquet'))} (FORMAT PARQUET)"
+        )
+        con.execute(
+            f"COPY (SELECT {', '.join(TARGET_COLUMNS)} FROM targets) TO {_sql_str(str(lake_dir / 'sales_targets.csv'))} (HEADER)"
+        )
+    except duckdb.Error as exc:
+        raise ExtractError(f"mapping failed: {redact(str(exc))}") from None
+    return counts
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--inspect", action="store_true", help="list the source's tables and columns, read-only")
+    args = parser.parse_args(argv)
+    try:
+        with closing(connect()) as con:
+            if args.inspect:
+                print(inspect(con))
+                return 0
+            mapping = Path(os.environ.get("EXTRACT_MAPPING", DEFAULT_MAPPING))
+            counts = extract(con, mapping, (PROJECT_DIR / "data_lake").resolve())
+    except ExtractError as exc:
+        print(f"extract_postgres: {exc}", file=sys.stderr)
+        return 1
+    print(f"extracted from Postgres: {counts['sales']} sales lines, {counts['targets']} targets")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
+**`tests/test_extract_postgres.py`**
+
+```python
+"""Tests for scripts/extract_postgres.py. A DuckDB file stands in for Postgres (EXTRACT_SOURCE_ATTACH),
+so no database server is needed. The real mapping (scripts/postgres_mapping.sql) gets its own test
+once it exists."""
+
+import sys
+from pathlib import Path
+
+import duckdb
+import pytest
+
+PROJECT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT / "scripts"))
+import extract_postgres as ep  # noqa: E402
+
+MAPPING = """
+CREATE VIEW sales AS
+SELECT order_no AS "Order ID", CAST(ordered_at AS DATE) AS sale_date, rep AS rep_id, rep_full AS rep_name,
+       area AS region, product AS course_name, channel AS channel_type, qty AS quantity,
+       price AS unit_price, qty * price AS amount
+FROM src.erp.order_lines;
+CREATE VIEW targets AS
+SELECT rep AS rep_id, rep_full AS rep_name, fy AS fiscal_year, goal AS annual_target FROM src.erp.rep_goals;
+"""
+
+
+@pytest.fixture()
+def source(tmp_path, monkeypatch):
+    db = tmp_path / "source.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE SCHEMA erp")
+        con.execute("""CREATE TABLE erp.order_lines AS SELECT * FROM (VALUES
+            ('A-1', TIMESTAMP '2026-10-05 09:00', 'R1', 'Alice', 'Bangkok', 'Course A', 'Public', 2, 1000.0),
+            ('A-2', TIMESTAMP '2026-11-12 14:30', 'R2', 'Bob', 'North', 'Course B', 'In-house', 1, 5000.0)
+        ) t(order_no, ordered_at, rep, rep_full, area, product, channel, qty, price)""")
+        con.execute("""CREATE TABLE erp.rep_goals AS SELECT * FROM (VALUES
+            ('R1', 'Alice', 2027, 100000.0), ('R2', 'Bob', 2027, 80000.0)) t(rep, rep_full, fy, goal)""")
+    monkeypatch.setenv("EXTRACT_SOURCE_ATTACH", f"ATTACH '{db}' AS src (READ_ONLY)")
+    mapping = tmp_path / "mapping.sql"
+    mapping.write_text(MAPPING)
+    monkeypatch.setenv("EXTRACT_MAPPING", str(mapping))
+    return mapping
+
+
+def test_extract_writes_the_mock_lake_contract(source, tmp_path):
+    lake = tmp_path / "lake"
+    with ep.connect() as con:
+        assert ep.extract(con, source, lake) == {"sales": 2, "targets": 2}
+    with duckdb.connect() as con:
+        sales = con.execute(f"SELECT * FROM read_parquet('{lake}/raw_sales_2026.parquet') ORDER BY 1").fetchall()
+        columns = [d[0] for d in con.description]
+        targets = con.execute(f"SELECT * FROM read_csv_auto('{lake}/sales_targets.csv') ORDER BY 1").fetchall()
+    assert columns == ep.SALES_COLUMNS
+    assert sales[0][0] == "A-1" and str(sales[0][1]) == "2026-10-05" and sales[0][-1] == 2000.0
+    assert [t[0] for t in targets] == ["R1", "R2"]
+
+
+def test_inspect_lists_tables_and_columns_only(source):
+    with ep.connect() as con:
+        text = ep.inspect(con)
+    assert "erp.order_lines" in text and "erp.rep_goals" in text and "order_no VARCHAR" in text
+    assert "Alice" not in text  # metadata only, no row values
+
+
+@pytest.mark.parametrize(
+    "mapping, message",
+    [
+        (None, "postgres_mapping.sql not found"),
+        ("CREATE VIEW sales AS SELECT 1 AS x;", "missing columns"),
+        (MAPPING.replace("FROM src.erp.order_lines", "FROM src.erp.order_lines WHERE false"), "`sales` returned no rows"),
+        (MAPPING.split("CREATE VIEW targets")[0], "did not create the view `targets`"),
+    ],
+)
+def test_bad_mapping_fails_clearly(source, tmp_path, mapping, message):
+    path = tmp_path / "postgres_mapping.sql"
+    if mapping is not None:
+        path.write_text(mapping)
+    with ep.connect() as con, pytest.raises(ep.ExtractError, match=message):
+        ep.extract(con, path, tmp_path / "lake")
+    assert not (tmp_path / "lake" / "raw_sales_2026.parquet").exists()
+
+
+def test_main_exit_codes(source, monkeypatch, capsys):
+    monkeypatch.setattr(ep, "PROJECT_DIR", source.parent)
+    assert ep.main([]) == 0
+    assert "2 sales lines, 2 targets" in capsys.readouterr().out
+    monkeypatch.setenv("EXTRACT_MAPPING", str(source.parent / "nope.sql"))
+    assert ep.main([]) == 1
+
+
+def test_passwords_are_redacted(monkeypatch):
+    monkeypatch.setenv("PGPASSWORD", "s3cret-pw")
+    text = ep.redact("connection to server failed: password=s3cret-pw host=10.0.0.5; also s3cret-pw")
+    assert "s3cret-pw" not in text and "10.0.0.5" in text
+
+
+def test_unreachable_source_reports_without_password(monkeypatch):
+    monkeypatch.setenv("PGPASSWORD", "s3cret-pw")
+    monkeypatch.setenv("EXTRACT_SOURCE_ATTACH", "ATTACH '/nonexistent/dir/x.duckdb' AS src (READ_ONLY)")
+    with pytest.raises(ep.ExtractError, match="could not attach the source") as info:
+        ep.connect()
+    assert "s3cret-pw" not in str(info.value)
+```
+
 ### 11.3 Hosting (Docker + Cloudflare Tunnel + Cloudflare Access)
 
 ```text
@@ -4254,7 +4523,12 @@ browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel 
 refresher (every hour: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse`
 ```
 
-The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step is the mock generator for now; for real data, set `REFRESH_EXTRACT_CMD` to a command that fills `data_lake/`, and adjust the dbt sources if the files change.
+The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes on the hour. The extract step is the mock generator for now. To switch to PostgreSQL:
+1. On the server, create `deploy/source.env` with mode 600 and a read-only user: `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`. `deploy.sh` never copies or deletes this file, and git ignores it.
+2. Run `docker compose exec refresher python scripts/extract_postgres.py --inspect`, then write `scripts/postgres_mapping.sql`.
+3. Set `REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py` on the refresher, then deploy.
+
+`dim_date` covers 2025–2027; widen it if the source has older or later sales.
 
 The hostname, server and tunnel ID below are this deployment's values (`agentic-dashboard.praponb.com`, `prapon@192.168.1.49`); replace them for your own. Order matters: **create the Access application before the DNS record**, so the hostname is never reachable without a login.
 
@@ -4316,9 +4590,12 @@ FROM warehouse AS refresher
 RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin refresher \
  && mkdir /data && chown 10001:10001 /data \
  && rm -rf /app/data_lake /app/target /app/logs \
- && ln -s /tmp/data_lake /app/data_lake
-# ^ the root filesystem is read-only at run time, so the extract writes data_lake/ into /tmp
-COPY scripts/refresh_warehouse.py scripts/
+ && ln -s /tmp/data_lake /app/data_lake \
+ && /opt/dbt-venv/bin/python -c "import duckdb; duckdb.connect(config={'extension_directory': '/opt/duckdb_extensions'}).install_extension('postgres')" \
+ && chmod -R a+rX /opt/duckdb_extensions
+# ^ the root filesystem is read-only at run time, so the extract writes data_lake/ into /tmp,
+#   and DuckDB's postgres extension (scripts/extract_postgres.py) is installed here at build time
+COPY scripts/refresh_warehouse.py scripts/extract_postgres.py scripts/publish_marts_to_postgres.py scripts/
 ENV PATH=/opt/dbt-venv/bin:$PATH \
     HOME=/tmp \
     TZ=Asia/Bangkok \
@@ -4326,6 +4603,7 @@ ENV PATH=/opt/dbt-venv/bin:$PATH \
     DBT_TARGET_PATH=/tmp/dbt/target \
     DBT_LOG_PATH=/tmp/dbt/logs \
     REFRESH_DATA_DIR=/data \
+    DUCKDB_EXTENSION_DIRECTORY=/opt/duckdb_extensions \
     REFRESH_SEED=/app/warehouse.duckdb
 USER 10001
 HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --start-interval=2s --retries=2 \
@@ -4398,7 +4676,8 @@ name: agentic-dashboard
 # Cloudflare Access (login) protects the hostname; the app itself has no row-level security.
 # Deploy from the Mac with deploy/deploy.sh. deploy/.env holds HOST_UID/HOST_GID (written by it).
 # Refresh now:  docker compose exec refresher python scripts/refresh_warehouse.py --once
-# The data source is the mock generator for now; set REFRESH_EXTRACT_CMD for a real one.
+# The data source is the mock generator for now. Inspect the Postgres source (read-only):
+#   docker compose exec refresher python scripts/extract_postgres.py --inspect
 
 services:
   refresher:
@@ -4407,6 +4686,9 @@ services:
       dockerfile: Dockerfile.dashboard
       target: refresher
     image: agentic-dashboard-refresher:latest
+    env_file:
+      - path: source.env          # Postgres login (PGHOST, PGUSER, PGPASSWORD…); server only, mode 600
+        required: false
     environment:
       REFRESH_EVERY_MIN: "60"     # on the hour
       REFRESH_STALE_HOURS: "3"    # healthcheck turns unhealthy after 3 h without a success
@@ -4490,6 +4772,7 @@ ingress:
 #
 # Copies the project (no local data, venv or secrets) to ~/agentic-dashboard on the server,
 # sends the tunnel credentials file with mode 600, then builds and starts the containers.
+# deploy/source.env (Postgres login for the refresher) exists only on the server and is never copied or deleted.
 # The image build runs `dbt build`, so a failing dbt test stops the deploy. The data lives in the
 # `warehouse` volume and survives deploys; the refresher container rebuilds it every hour.
 set -euo pipefail
@@ -4509,7 +4792,7 @@ rsync -az --delete \
   --exclude .venv/ --exclude '__pycache__/' --exclude .pytest_cache/ --exclude target/ \
   --exclude logs/ --exclude dbt_packages/ --exclude data_lake/ --exclude 'warehouse.duckdb*' \
   --exclude .env --exclude docker/.env --exclude .mcp.json --exclude .user.yml \
-  --exclude 'deploy/.env' --exclude 'deploy/cloudflared/*.json' \
+  --exclude 'deploy/.env' --exclude 'deploy/source.env' --exclude 'deploy/cloudflared/*.json' \
   "$PROJECT/" "$HOST:$REMOTE_DIR/"
 
 echo "==> Sending tunnel credentials (mode 600)"
@@ -4548,4 +4831,4 @@ ssh "$HOST" "cd $REMOTE_DIR/deploy \
 - **Direct Postgres access bypasses RLS:** Postgres is published on `127.0.0.1:5432` for the publish script. Anyone using that port reads all rows.
 - **Enterprise stack tested on one machine:** Docker 29.9.3 on macOS (arm64). Re-run `check_enterprise_stack.py` after upgrading image tags.
 - **Dashboard has no RLS:** the Section 11 page shows every row to whoever can open it. Its only protection when hosted is the Cloudflare Access login.
-- **Hosted dashboard still uses mock data:** the hourly refresh and its volume are in place, but the extract step is the mock generator. Real data needs a `REFRESH_EXTRACT_CMD` for the source, and possibly matching dbt sources.
+- **Hosted dashboard still uses mock data:** the hourly refresh, its volume and the PostgreSQL extract are in place. Switching over needs the server's `deploy/source.env` and a deployment-specific `scripts/postgres_mapping.sql` (Section 11.3).

@@ -44,9 +44,12 @@ FROM warehouse AS refresher
 RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin refresher \
  && mkdir /data && chown 10001:10001 /data \
  && rm -rf /app/data_lake /app/target /app/logs \
- && ln -s /tmp/data_lake /app/data_lake
-# ^ the root filesystem is read-only at run time, so the extract writes data_lake/ into /tmp
-COPY scripts/refresh_warehouse.py scripts/
+ && ln -s /tmp/data_lake /app/data_lake \
+ && /opt/dbt-venv/bin/python -c "import duckdb; duckdb.connect(config={'extension_directory': '/opt/duckdb_extensions'}).install_extension('postgres')" \
+ && chmod -R a+rX /opt/duckdb_extensions
+# ^ the root filesystem is read-only at run time, so the extract writes data_lake/ into /tmp,
+#   and DuckDB's postgres extension (scripts/extract_postgres.py) is installed here at build time
+COPY scripts/refresh_warehouse.py scripts/extract_postgres.py scripts/publish_marts_to_postgres.py scripts/
 ENV PATH=/opt/dbt-venv/bin:$PATH \
     HOME=/tmp \
     TZ=Asia/Bangkok \
@@ -54,6 +57,7 @@ ENV PATH=/opt/dbt-venv/bin:$PATH \
     DBT_TARGET_PATH=/tmp/dbt/target \
     DBT_LOG_PATH=/tmp/dbt/logs \
     REFRESH_DATA_DIR=/data \
+    DUCKDB_EXTENSION_DIRECTORY=/opt/duckdb_extensions \
     REFRESH_SEED=/app/warehouse.duckdb
 USER 10001
 HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --start-interval=2s --retries=2 \
