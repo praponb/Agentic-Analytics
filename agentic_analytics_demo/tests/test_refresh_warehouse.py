@@ -128,3 +128,26 @@ def test_next_run_is_aligned_to_the_clock():
     top_of_hour = datetime(2026, 12, 2, 1, 0, tzinfo=timezone.utc).timestamp()
     assert rw.seconds_until_next(60, top_of_hour + 15 * 60) == 45 * 60
     assert rw.seconds_until_next(60, top_of_hour) == 60 * 60
+
+
+def test_publish_runs_on_the_live_warehouse_and_failure_keeps_refresh_ok(env, tmp_path, monkeypatch):
+    data_dir, _ = env
+    seen = tmp_path / "published_from.txt"
+    ok_cmd = [sys.executable, "-c", f"import os; open({str(seen)!r}, 'w').write(os.environ['DUCKDB_PATH']); print('published 5 tables')"]
+    monkeypatch.setenv("REFRESH_PUBLISH_CMD", shlex.join(ok_cmd))
+    assert rw.main(["--once"]) == 0
+    assert seen.read_text() == str(data_dir / "warehouse.duckdb")
+    status = json.loads((data_dir / "refresh_status.json").read_text())
+    assert status["ok"] is True and status["publish"]["ok"] is True and status["publish"]["error"] is None
+
+    monkeypatch.setenv("REFRESH_PUBLISH_CMD", shlex.join([sys.executable, "-c", "import sys; print('pg down', file=sys.stderr); sys.exit(1)"]))
+    assert rw.main(["--once"]) == 0  # the warehouse itself refreshed fine
+    status = json.loads((data_dir / "refresh_status.json").read_text())
+    assert status["ok"] is True and status["publish"]["ok"] is False and "pg down" in status["publish"]["error"]
+    assert rw.healthcheck(data_dir, 3)[0] is True
+
+
+def test_no_publish_without_command(env):
+    data_dir, _ = env
+    assert rw.main(["--once"]) == 0
+    assert "publish" not in json.loads((data_dir / "refresh_status.json").read_text())

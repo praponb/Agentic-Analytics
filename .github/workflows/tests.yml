@@ -113,7 +113,7 @@ jobs:
         run: uv sync --frozen --group dashboard
 
       - name: Run dashboard tests
-        run: uv run --no-sync pytest tests/test_dashboard.py -v -p no:cacheprovider
+        run: uv run --no-sync pytest tests/test_dashboard.py tests/test_dashboard_pages.py -v -p no:cacheprovider
 
   dashboard-image:
     # The hosted dashboard image (agentic-dashboard.praponb.com). The build runs `dbt build`,

@@ -391,6 +391,8 @@ A small web page for one trusted viewer, built on the marts from step 6 of Secti
 | Targets exist per rep and fiscal year, so target figures ignore the region, channel and course filters, and the page says so. | Otherwise % of target would compare filtered actuals with an unfiltered target. |
 | Fiscal year runs October–September, named by its end year (`dim_date`); the month chart always shows all 12 fiscal months, zero-filled. | Matches the `fiscal_year_naming = end` setting. |
 | Charts use one colour pair that passes contrast and colour-blind checks in both light and dark themes (`#3987e5` actual, `#d95926` target), with a legend, tooltips and a table view. | Streamlit's theme detection lags, so per-theme colours flicker. |
+| The **Source database** page reads the source PostgreSQL with the refresher's read-only login, attached `READ_ONLY`; the hosted container also forces read-only transactions and a 15 s statement timeout (`PGOPTIONS`). Table and column names come from `pg_catalog` and are quoted; search text is escaped (`dashboard/source.py`). | Browsing the source must never change it or stall it, and works for any Postgres, not only the demo. |
+| Metabase reads **through Cube**, never the marts directly. Two Cube SQL users: `admin` (all rows) and `rep01` (Cube adds `rep_id = 'REP01'`). Metabase permissions keep Boonsom's account to the `rep01` connection and its own collection; `scripts/setup_metabase.py` checks this by logging in as Boonsom on every deploy. | Row-level security lives in one place (cube.js), so every tool on top gets it. |
 | Hosted, the warehouse is rebuilt every 15 minutes into a **staging file**, checked (all marts present, `fact_sales` not empty), then swapped in with an atomic rename (`scripts/refresh_warehouse.py`). A failed refresh leaves the previous file live, and the page says when the last refresh failed. | Readers never see a half-built file, and bad source data never replaces good data. |
 
 ### 11.2 Files
@@ -417,11 +419,27 @@ dashboard = [
 
 <<PFILE:dashboard/data.py:python>>
 
+The app has three pages. `dashboard/app.py` is the entry point and navigation; the Sales page is the original dashboard.
+
 <<PFILE:dashboard/app.py:python>>
+
+<<PFILE:dashboard/sales_page.py:python>>
 
 <<PFILE:tests/test_dashboard.py:python>>
 
 The tests build their own small warehouse, so they need no dbt run. Without Streamlit installed they skip themselves.
+
+**Source database** page (read-only catalog, table diagram, row browser, daily activity) and **Data flow & BI tools** page (live pipeline status, Cube row-level security side by side, links to Metabase and Cube). Locally, with no source or Cube configured, both pages say so instead of failing:
+
+<<PFILE:dashboard/source.py:python>>
+
+<<PFILE:dashboard/source_page.py:python>>
+
+<<PFILE:dashboard/bi.py:python>>
+
+<<PFILE:dashboard/flow_page.py:python>>
+
+<<PFILE:tests/test_dashboard_pages.py:python>>
 
 The scheduled refresh job (hosted copy, Section 11.3) and its tests. The tests replace the extract and dbt steps with tiny fake commands:
 
@@ -437,12 +455,24 @@ The PostgreSQL extract (for real data). It attaches the source **read-only** thr
 
 <<PFILE:tests/test_extract_postgres.py:python>>
 
+**Cube and the marts publish (differ from the reference project):** the Cube model counts orders as distinct `order_number` (with `line_count` for lines) and adds `fiscal_year`; the publish script builds the tables in `marts_staging` and swaps them in with one `DO` block (one transaction), then grants read access to `PUBLISH_GRANT_TO`. The hosted refresher runs it after every refresh (`REFRESH_PUBLISH_CMD`); a failed publish is recorded but does not fail the refresh.
+
+<<PFILE:docker/cube_schema/model/sales.yml:yaml>>
+
+<<PFILE:scripts/publish_marts_to_postgres.py:python>>
+
+Metabase setup (idempotent, standard library only; run by the `metabase-setup` service on every deploy):
+
+<<PFILE:scripts/setup_metabase.py:python>>
+
 ### 11.3 Hosting (Docker + Cloudflare Tunnel + Cloudflare Access)
 
 ```text
-browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel container ─► dashboard:8501
-                                                                                     │ reads (read-only)
-refresher (every 15 min: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse`
+browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel ─┬─► dashboard:8501   agentic-dashboard
+                                                                     ├─► metabase:3000    agentic-metabase
+                                                                     └─► cube:4000        agentic-cube (Playground)
+source Postgres ─► refresher (every 15 min: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse` ─► dashboard
+                                   └─► publish marts ─► analytics-postgres ─► cube (RLS) ─► metabase (SQL API: admin / rep01)
 ```
 
 The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes every 15 minutes, at :00, :15, :30 and :45 Bangkok time (`REFRESH_EVERY_MIN`). The extract step reads PostgreSQL (`REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py`). Until a real database is connected, that is **`demo-postgres`**: a mock training-company ERP, loaded once when its volume is created. It holds about 50,000 order lines in 26,652 orders, from 3 January 2022 to 30 November 2026, with 500 customers, 8 reps and 10 courses. Reps join and leave and courses launch and retire over time; the generator only uses reps employed and courses on sale on each order's date. The **`demo-feeder`** service calls `sales.add_demo_orders()` 5 minutes before each refresh (:10, :25, :40 and :55), adding 1–2 orders, so every refresh shows new data. Its `FEED_*` settings control the timing and the number of orders. The database is reachable only on the server's `127.0.0.1:55432`, for psql or DBeaver over an SSH tunnel.
@@ -454,6 +484,7 @@ The data lives in the `warehouse` volume, so it survives redeploys. On first sta
   2. Run `docker compose exec refresher python scripts/extract_postgres.py --inspect`.
   3. Adapt `scripts/postgres_mapping.sql`.
   4. Remove the `demo-postgres` and `demo-feeder` services and the refresher's `depends_on`, then deploy.
+- **Metabase and Cube:** `analytics-postgres` holds the published marts (database `warehouse`, owner `marts_writer`, read by `cube_reader`) and Metabase's settings (`metabase_app`, owner `metabase`); it has no host port. Cube runs in dev mode so its Playground is available at `agentic-cube`, behind Cloudflare Access; its SQL API (`cube:15432`) is reachable only inside the Compose network. `metabase-setup` creates the admin (`admin@praponb.com`) and Boonsom (`boonsom@praponb.com`) accounts, both Cube connections, the group, permissions, two collections and two starter dashboards with the same nine questions, then checks Boonsom's restrictions. Their secrets live in `deploy/analytics.env` on the server (mode 600; `deploy.sh` adds any missing key with a random value and never changes an existing one). Read a Metabase password on the server with `grep MB_ADMIN_PASSWORD ~/agentic-dashboard/deploy/analytics.env`.
 - **Date range:** `dim_date` covers fiscal years FY2020–FY2035 (1 October 2019 to 30 September 2035). Sales outside that range fail the `fact_sales` → `dim_date` relationships test, so the refresh stops instead of silently dropping rows.
 
 <<PFILE:deploy/demo-postgres/01_schema.sql:sql>>
@@ -464,16 +495,18 @@ The data lives in the `warehouse` volume, so it survives redeploys. On first sta
 
 <<PFILE:deploy/demo-postgres/04_reader.sh:bash>>
 
+<<PFILE:deploy/analytics-postgres/01_init.sh:bash>>
+
 The hostname, server and tunnel ID below are this deployment's values (`agentic-dashboard.praponb.com`, `prapon@192.168.1.49`); replace them for your own. Order matters: **create the Access application before the DNS record**, so the hostname is never reachable without a login.
 
-1. **Access:** Cloudflare Zero Trust → Access → Applications → Self-hosted, destination `<hostname>`, policy *Allow* with *Include → Emails = <you>*.
+1. **Access:** Cloudflare Zero Trust → Access → Applications → Self-hosted, destinations `<hostname>`, `agentic-metabase.<domain>` and `agentic-cube.<domain>` (one application, three public hostnames), policy *Allow* with *Include → Emails = <you>*.
 2. **Tunnel and DNS** (from a machine where `cloudflared tunnel login` was run):
    ```bash
    cloudflared tunnel create --credentials-file deploy/cloudflared/<id>.json agentic-dashboard
-   cloudflared tunnel --config deploy/cloudflared/config.yml route dns <id> <hostname>
+   cloudflared tunnel --config deploy/cloudflared/config.yml route dns <id> <hostname>   # once per hostname
    ```
    Put the ID into `deploy/cloudflared/config.yml`. Keep the credentials file out of git. Always pass `--config` and the ID: if `~/.cloudflared/config.yml` names another tunnel, `route dns <name> <host>` routes to *that* tunnel.
-3. **Deploy:** `deploy/deploy.sh` copies the project to the server (no venv, data or secrets), sends the credentials file with mode 600, builds the images and starts the five containers (`demo-postgres`, `demo-feeder`, `refresher`, `dashboard`, `tunnel`). Re-run it to update. To refresh outside the schedule: `docker compose exec refresher python scripts/refresh_warehouse.py --once`.
+3. **Deploy:** `deploy/deploy.sh` copies the project to the server (no venv, data or secrets), sends the credentials file with mode 600, builds the images and starts the services: `demo-postgres`, `demo-feeder`, `refresher`, `dashboard`, `analytics-postgres`, `cubestore`, `cube`, `metabase`, the one-shot `metabase-setup`, and `tunnel`. After changing the tunnel's `config.yml`, run `docker compose restart tunnel`. Re-run it to update. To refresh outside the schedule: `docker compose exec refresher python scripts/refresh_warehouse.py --once`.
 
 <<PFILE:Dockerfile.dashboard:dockerfile>>
 
@@ -489,6 +522,8 @@ The hostname, server and tunnel ID below are this deployment's values (`agentic-
 - On the server: `docker compose ps` shows the refresher and the dashboard as `healthy`; `docker compose logs refresher` shows `refreshed /data/warehouse.duckdb`; `curl -s 127.0.0.1:8502/_stcore/health` prints `ok`; `docker compose logs tunnel` shows 4 *Registered tunnel connection* lines.
 - Without a login, `curl -sI https://<hostname>/_stcore/health` returns `302` to `<team>.cloudflareaccess.com`, never `ok`.
 - After logging in, the page shows the Section 10 step 8 figures and, under the title, *Data refreshed HH:MM Bangkok time (every 15 min).*
+- `docker compose logs refresher` shows `publish: ok … published 5 tables`; `docker compose logs metabase-setup` ends with `ok: … Boonsom sees only REP01 rows and only their own collection`.
+- The *Data flow & BI tools* page lists Refresh, Publish, Metabase and Cube as OK, and its row-level security panels show every rep as admin and only Boonsom as `rep01`.
 
 ---
 
@@ -501,6 +536,7 @@ The hostname, server and tunnel ID below are this deployment's values (`agentic-
 - **Relative lake paths:** staging views store `read_parquet('data_lake/…')`. Tools other than this server must open `warehouse.duckdb` with the project root as working directory (or use `materialized='table'` for those models).
 - **CSV encoding:** lake CSVs must be UTF-8. Convert legacy Thai encodings (TIS-620 / CP874) before landing files.
 - **DuckDB 1.x info pragmas:** read-only pragmas such as `PRAGMA version` or `PRAGMA table_info(...)` are accepted on DuckDB 1.x (the parser rewrites them to SELECT) and rejected on 2.x. State-changing pragmas are rejected on both.
+- **Metabase permissions (open-source edition):** it cannot hide a connection's data from a group, only stop the group from querying it and from opening collections. Boonsom's account is limited that way (no queries on the all-reps connection, only its own collection); the rows themselves are limited by Cube on the `rep01` connection. An admin who edits the group's permissions can widen them, so the Cube login is the boundary that matters.
 - **Cube SQL API coverage:** Cube's SQL layer does not support every SQL shape. Joining two hand-written subqueries (`… JOIN (SELECT … FROM SalesReps) r ON …`) fails with `Use __cubeJoinField to join Cubes`, and `WHERE x = 'a' OR 1=1` fails with a rewrite error, for admins too. Query across cubes by selecting members of joined cubes instead (`SELECT SalesReps.rep_name, MEASURE(Sales.total_revenue) FROM Sales CROSS JOIN SalesReps GROUP BY 1`).
 - **Unprotected cubes:** `Courses` is not filtered by RLS (the course list is not sensitive). Add a cube to `RLS_MEMBERS` in `cube.js` if it must be filtered.
 - **Direct Postgres access bypasses RLS:** Postgres is published on `127.0.0.1:5432` for the publish script. Anyone using that port reads all rows.

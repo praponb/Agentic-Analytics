@@ -3218,6 +3218,8 @@ A small web page for one trusted viewer, built on the marts from step 6 of Secti
 | Targets exist per rep and fiscal year, so target figures ignore the region, channel and course filters, and the page says so. | Otherwise % of target would compare filtered actuals with an unfiltered target. |
 | Fiscal year runs October–September, named by its end year (`dim_date`); the month chart always shows all 12 fiscal months, zero-filled. | Matches the `fiscal_year_naming = end` setting. |
 | Charts use one colour pair that passes contrast and colour-blind checks in both light and dark themes (`#3987e5` actual, `#d95926` target), with a legend, tooltips and a table view. | Streamlit's theme detection lags, so per-theme colours flicker. |
+| The **Source database** page reads the source PostgreSQL with the refresher's read-only login, attached `READ_ONLY`; the hosted container also forces read-only transactions and a 15 s statement timeout (`PGOPTIONS`). Table and column names come from `pg_catalog` and are quoted; search text is escaped (`dashboard/source.py`). | Browsing the source must never change it or stall it, and works for any Postgres, not only the demo. |
+| Metabase reads **through Cube**, never the marts directly. Two Cube SQL users: `admin` (all rows) and `rep01` (Cube adds `rep_id = 'REP01'`). Metabase permissions keep Boonsom's account to the `rep01` connection and its own collection; `scripts/setup_metabase.py` checks this by logging in as Boonsom on every deploy. | Row-level security lives in one place (cube.js), so every tool on top gets it. |
 | Hosted, the warehouse is rebuilt every 15 minutes into a **staging file**, checked (all marts present, `fact_sales` not empty), then swapped in with an atomic rename (`scripts/refresh_warehouse.py`). A failed refresh leaves the previous file live, and the page says when the last refresh failed. | Readers never see a half-built file, and bad source data never replaces good data. |
 
 ### 11.2 Files
@@ -3470,19 +3472,44 @@ def kpis(lines: pd.DataFrame, rep_targets: pd.DataFrame) -> dict:
     }
 ```
 
+The app has three pages. `dashboard/app.py` is the entry point and navigation; the Sales page is the original dashboard.
+
 **`dashboard/app.py`**
 
 ```python
-"""Sales dashboard (hosted at https://agentic-dashboard.praponb.com behind Cloudflare Access).
+"""Agentic Analytics dashboard (hosted at https://agentic-dashboard.praponb.com behind Cloudflare Access).
 
 Run locally from the project root:
     uv sync --group dashboard
     uv run --group dashboard streamlit run dashboard/app.py
 
 Locally it listens on http://127.0.0.1:8501 only (see .streamlit/config.toml); the hosted copy
-(Dockerfile.dashboard, deploy/) is reachable only through a Cloudflare Access login. It shows
-every row in the warehouse, with no row-level security. For per-user dashboards use Metabase
-via Cube.
+(Dockerfile.dashboard, deploy/) is reachable only through a Cloudflare Access login.
+
+Pages:
+    Sales                 sales_page.py   the dbt marts in warehouse.duckdb (default page)
+    Source database       source_page.py  the source PostgreSQL, read-only: tables, diagram, rows, activity
+    Data flow & BI tools  flow_page.py    pipeline status, Cube row-level security, links to Metabase and Cube
+"""
+
+import streamlit as st
+
+st.set_page_config(page_title="Agentic Analytics Dashboard", page_icon="📊", layout="wide")
+
+st.navigation([
+    st.Page("sales_page.py", title="Sales", icon=":material/bar_chart:", default=True),
+    st.Page("source_page.py", title="Source database", icon=":material/database:", url_path="source"),
+    st.Page("flow_page.py", title="Data flow & BI tools", icon=":material/account_tree:", url_path="flow"),
+]).run()
+```
+
+**`dashboard/sales_page.py`**
+
+```python
+"""Sales page of the dashboard (the default page; dashboard/app.py is the entry point).
+
+Shows every row in the warehouse, with no row-level security. For per-user dashboards use
+Metabase via Cube (see the "Data flow & BI tools" page).
 """
 
 from __future__ import annotations
@@ -3497,8 +3524,6 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import data  # noqa: E402  (local module next to this file)
-
-st.set_page_config(page_title="Agentic Analytics Dashboard", page_icon="📊", layout="wide")
 
 # Categorical slots 1-2 (blue, orange), dark-surface steps. This pair passes the palette
 # checks (lightness, chroma, colour-blind separation, 3:1 contrast) on BOTH the light and the
@@ -3874,6 +3899,824 @@ def test_app_reports_locked_warehouse(warehouse):
 
 The tests build their own small warehouse, so they need no dbt run. Without Streamlit installed they skip themselves.
 
+**Source database** page (read-only catalog, table diagram, row browser, daily activity) and **Data flow & BI tools** page (live pipeline status, Cube row-level security side by side, links to Metabase and Cube). Locally, with no source or Cube configured, both pages say so instead of failing:
+
+**`dashboard/source.py`**
+
+```python
+"""Read-only access to the source PostgreSQL, for the dashboard's "Source database" page.
+
+Connection: libpq's PG* variables (hosted: deploy/source.env, the refresher's read-only login),
+attached READ_ONLY through DuckDB's postgres extension. The hosted container also sets
+PGOPTIONS to a 15 s statement timeout and read-only transactions. Every query sent to Postgres
+is built here from catalog names (quoted) and escaped literals, never from raw user input.
+
+Works with any Postgres source: tables, columns and foreign keys come from pg_catalog, limited
+to what the login may SELECT (and to SOURCE_SCHEMAS, a comma list, if set).
+"""
+
+from __future__ import annotations
+
+import os
+from contextlib import closing
+
+import duckdb
+import pandas as pd
+
+DEFAULT_ATTACH = "ATTACH '' AS src (TYPE postgres, READ_ONLY)"
+EXACT_COUNT_LIMIT = 5_000_000  # above this planner estimate, show the estimate instead of count(*)
+TIME_TYPES = ("timestamp with time zone", "timestamp without time zone", "date")
+
+
+class SourceUnavailable(RuntimeError):
+    """No source configured, or it could not be reached."""
+
+
+def configured() -> bool:
+    return bool(os.environ.get("PGHOST") or os.environ.get("SOURCE_ATTACH"))
+
+
+def describe() -> str:
+    """Where the source is, without the login: host/database or 'not configured'."""
+    if not configured():
+        return "not configured"
+    return f"{os.environ.get('PGDATABASE', '?')} on {os.environ.get('PGHOST', '?')}"
+
+
+def redact(text: str) -> str:
+    password = os.environ.get("PGPASSWORD")
+    return text.replace(password, "***") if password else text
+
+
+def ident(name: str) -> str:
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def literal(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _connect() -> duckdb.DuckDBPyConnection:
+    if not configured():
+        raise SourceUnavailable("No source database is configured (PGHOST is not set).")
+    ext_dir = os.environ.get("DUCKDB_EXTENSION_DIRECTORY")
+    con = duckdb.connect(":memory:", config={"extension_directory": ext_dir} if ext_dir else {})
+    attach = os.environ.get("SOURCE_ATTACH", DEFAULT_ATTACH)
+    try:
+        try:
+            con.execute("LOAD postgres")
+        except duckdb.Error:
+            con.execute("INSTALL postgres")  # local runs; the image has it built in
+            con.execute("LOAD postgres")
+        con.execute(attach)
+    except duckdb.Error as exc:
+        con.close()
+        raise SourceUnavailable(f"Could not connect to the source: {redact(str(exc))}") from None
+    return con
+
+
+def query(sql: str) -> pd.DataFrame:
+    """Run one Postgres query (passed through unchanged) and return the rows."""
+    try:
+        with closing(_connect()) as con:
+            return con.execute(f"SELECT * FROM postgres_query('src', {literal(sql)})").df()
+    except duckdb.Error as exc:
+        raise SourceUnavailable(f"Source query failed: {redact(str(exc))}") from None
+
+
+def _schema_filter(alias: str = "n") -> str:
+    base = f"{alias}.nspname NOT IN ('pg_catalog', 'information_schema') AND {alias}.nspname NOT LIKE 'pg\\_%'"
+    wanted = [s.strip() for s in os.environ.get("SOURCE_SCHEMAS", "").split(",") if s.strip()]
+    if wanted:
+        base += f" AND {alias}.nspname IN ({', '.join(literal(s) for s in wanted)})"
+    return base
+
+
+def tables_sql() -> str:
+    return f"""
+        SELECT n.nspname::text AS schema, c.relname::text AS "table",
+               CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' ELSE 'table' END AS kind,
+               greatest(c.reltuples, 0)::bigint AS est_rows,
+               obj_description(c.oid, 'pg_class') AS comment
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relkind IN ('r', 'p', 'v', 'm') AND {_schema_filter()} AND has_table_privilege(c.oid, 'SELECT')
+        ORDER BY 1, 2"""
+
+
+def columns_sql() -> str:
+    return f"""
+        SELECT n.nspname::text AS schema, c.relname::text AS "table", a.attnum::int AS position,
+               a.attname::text AS "column", format_type(a.atttypid, a.atttypmod) AS type,
+               a.attnotnull AS not_null, a.attgenerated::text <> '' AS generated,
+               EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'p'
+                       AND a.attnum = ANY (k.conkey)) AS primary_key,
+               col_description(c.oid, a.attnum) AS comment
+        FROM pg_attribute a
+        JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'p', 'v', 'm')
+          AND {_schema_filter()} AND has_table_privilege(c.oid, 'SELECT')
+        ORDER BY 1, 2, 3"""
+
+
+def foreign_keys_sql() -> str:
+    def cols(rel: str, keys: str) -> str:
+        return (f"(SELECT string_agg(a.attname::text, ', ' ORDER BY u.ord) FROM unnest(k.{keys}) WITH ORDINALITY u(attnum, ord) "
+                f"JOIN pg_attribute a ON a.attrelid = k.{rel} AND a.attnum = u.attnum)")
+    return f"""
+        SELECT n.nspname::text AS schema, c.relname::text AS "table", {cols('conrelid', 'conkey')} AS columns,
+               rn.nspname::text AS ref_schema, rc.relname::text AS ref_table, {cols('confrelid', 'confkey')} AS ref_columns
+        FROM pg_constraint k
+        JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_class rc ON rc.oid = k.confrelid JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+        WHERE k.contype = 'f' AND {_schema_filter()}
+        ORDER BY 1, 2, 3"""
+
+
+def counts_sql(tables: pd.DataFrame) -> str | None:
+    """Exact row counts for the tables small enough to count; None if there are none."""
+    parts = [
+        f"SELECT {literal(r.schema)} AS schema, {literal(r.table)} AS \"table\", count(*)::bigint AS rows "
+        f"FROM {ident(r.schema)}.{ident(r.table)}"
+        for r in tables.itertuples()
+        if r.kind != "view" and r.est_rows <= EXACT_COUNT_LIMIT
+    ]
+    return " UNION ALL ".join(parts) or None
+
+
+def catalog() -> dict[str, pd.DataFrame]:
+    """tables (with `rows`: exact count, or the planner estimate for very large tables),
+    columns and foreign_keys."""
+    tables = query(tables_sql())
+    columns = query(columns_sql())
+    fkeys = query(foreign_keys_sql())
+    tables["rows"] = tables["est_rows"]
+    tables["exact"] = False
+    sql = counts_sql(tables)
+    if sql:
+        counts = query(sql).set_index(["schema", "table"])["rows"]
+        for i, r in tables.iterrows():
+            if (r["schema"], r["table"]) in counts.index:
+                tables.at[i, "rows"] = int(counts[(r["schema"], r["table"])])
+                tables.at[i, "exact"] = True
+    return {"tables": tables, "columns": columns, "foreign_keys": fkeys}
+
+
+def browse_sql(schema: str, table: str, *, search_column: str | None = None, search_text: str = "",
+               order_column: str | None = None, descending: bool = True, limit: int = 200) -> str:
+    sql = f"SELECT * FROM {ident(schema)}.{ident(table)}"
+    if search_column and search_text:
+        pattern = "%" + search_text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        sql += f" WHERE {ident(search_column)}::text ILIKE {literal(pattern)}"
+    if order_column:
+        sql += f" ORDER BY {ident(order_column)} {'DESC' if descending else 'ASC'} NULLS LAST"
+    return sql + f" LIMIT {max(1, min(int(limit), 1000))}"
+
+
+def time_columns(columns: pd.DataFrame, schema: str, table: str) -> list[str]:
+    cols = columns[(columns["schema"] == schema) & (columns["table"] == table)]
+    return cols[cols["type"].isin(TIME_TYPES)]["column"].tolist()
+
+
+def _bangkok_day(column: str, type_name: str) -> str:
+    if type_name == "timestamp with time zone":
+        return f"({ident(column)} AT TIME ZONE 'Asia/Bangkok')::date"
+    return f"{ident(column)}::date"
+
+
+def daily_sql(schema: str, table: str, column: str, type_name: str, days: int = 30) -> str:
+    day = _bangkok_day(column, type_name)
+    return (f"SELECT {day} AS day, count(*)::bigint AS rows FROM {ident(schema)}.{ident(table)} "
+            f"WHERE {day} > (now() AT TIME ZONE 'Asia/Bangkok')::date - {int(days)} GROUP BY 1 ORDER BY 1")
+
+
+def newest_sql(candidates: list[tuple[str, str, str]]) -> str:
+    """The newest value of each (schema, table, column), to pick the most active table."""
+    return " UNION ALL ".join(
+        f"SELECT {literal(s)} AS schema, {literal(t)} AS \"table\", {literal(c)} AS \"column\", "
+        f"max({ident(c)})::timestamptz AS newest FROM {ident(s)}.{ident(t)}"
+        for s, t, c in candidates
+    )
+
+
+def er_dot(tables: pd.DataFrame, columns: pd.DataFrame, fkeys: pd.DataFrame, max_columns: int = 12) -> str:
+    """Graphviz DOT for the tables and their foreign keys. Light boxes with dark text read on both
+    the light and the dark theme."""
+    def esc(text: object) -> str:
+        return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+    multi_schema = tables["schema"].nunique() > 1
+    lines = [
+        "digraph er {",
+        '  graph [rankdir=LR, bgcolor="transparent", nodesep=0.35, ranksep=0.9];',
+        '  node [shape=plain, fontname="Helvetica", fontsize=11, fontcolor="#1f2328"];',
+        '  edge [color="#8c959f", arrowsize=0.7, fontname="Helvetica", fontsize=9, fontcolor="#8c959f"];',
+    ]
+    for r in tables.itertuples():
+        node = f"{r.schema}.{r.table}"
+        title = node if multi_schema else r.table
+        rows = f"{int(r.rows):,} rows" if r.kind != "view" else "view"
+        cols = columns[(columns["schema"] == r.schema) & (columns["table"] == r.table)]
+        body = []
+        for c in cols.head(max_columns).itertuples():
+            key = "🔑 " if c.primary_key else ""
+            body.append(f'<tr><td align="left" port="{esc(c.column)}">{key}{esc(c.column)}</td>'
+                        f'<td align="left"><font color="#57606a">{esc(c.type)}</font></td></tr>')
+        if len(cols) > max_columns:
+            body.append(f'<tr><td colspan="2" align="left"><font color="#57606a">… {len(cols) - max_columns} more</font></td></tr>')
+        label = (f'<<table border="1" cellborder="0" cellspacing="0" cellpadding="3" bgcolor="#f6f8fa" color="#8c959f">'
+                 f'<tr><td colspan="2" bgcolor="#dbe9fb" align="left"><b>{esc(title)}</b>  '
+                 f'<font color="#57606a">{esc(rows)}</font></td></tr>{"".join(body)}</table>>')
+        lines.append(f'  "{esc(node)}" [label={label}];')
+    known = {f"{r.schema}.{r.table}" for r in tables.itertuples()}
+    for f in fkeys.itertuples():
+        src, dst = f"{f.schema}.{f.table}", f"{f.ref_schema}.{f.ref_table}"
+        if src in known and dst in known:
+            lines.append(f'  "{esc(src)}" -> "{esc(dst)}" [label="{esc(f.columns)}"];')
+    lines.append("}")
+    return "\n".join(lines)
+```
+
+**`dashboard/source_page.py`**
+
+```python
+"""Source database page: the PostgreSQL the warehouse is refreshed from, read-only.
+
+Tables, row counts and foreign keys come from pg_catalog, so this works for the demo ERP and for a
+real source alike (see dashboard/source.py). Nothing here writes: the login is read-only, the
+attach is READ_ONLY, and the hosted container forces read-only transactions with a 15 s timeout.
+"""
+
+from __future__ import annotations
+
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import altair as alt
+import pandas as pd
+import streamlit as st
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import data  # noqa: E402
+import source  # noqa: E402
+
+BLUE = "#3987e5"
+
+st.title("Source database")
+st.caption(
+    f"PostgreSQL **{source.describe()}**, read-only. The refresh reads it every 15 minutes "
+    "(scripts/postgres_mapping.sql), so new orders reach the Sales page within 15 minutes."
+)
+
+if not source.configured():
+    st.info("No source database is configured here. On the hosted copy it is set by deploy/source.env.")
+    st.stop()
+
+
+@st.cache_data(ttl=60, show_spinner="Reading the catalog…")
+def load_catalog() -> dict[str, pd.DataFrame]:
+    return source.catalog()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def run(sql: str) -> pd.DataFrame:
+    return source.query(sql)
+
+
+def to_bangkok(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    for col in out.columns:
+        if isinstance(out[col].dtype, pd.DatetimeTZDtype):
+            out[col] = out[col].dt.tz_convert(data.BANGKOK).dt.tz_localize(None)
+    return out
+
+
+try:
+    cat = load_catalog()
+except source.SourceUnavailable as exc:
+    st.error(str(exc))
+    st.stop()
+
+tables, columns, fkeys = cat["tables"], cat["columns"], cat["foreign_keys"]
+if tables.empty:
+    st.warning("This login cannot see any tables.")
+    st.stop()
+
+names = [f"{r.schema}.{r.table}" for r in tables.itertuples()]
+split = {f"{r.schema}.{r.table}": (r.schema, r.table) for r in tables.itertuples()}
+real = tables[tables["kind"] != "view"]
+
+# Most recent activity: the newest timestamp in any time column of a not-too-large table.
+candidates = [
+    (r.schema, r.table, c)
+    for r in real.itertuples() if r.rows <= source.EXACT_COUNT_LIMIT
+    for c in source.time_columns(columns, r.schema, r.table)
+]
+newest = pd.DataFrame(columns=["schema", "table", "column", "newest"])
+if candidates:
+    try:
+        newest = run(source.newest_sql(candidates)).dropna(subset=["newest"]).sort_values("newest", ascending=False)
+    except source.SourceUnavailable as exc:
+        st.warning(str(exc))
+
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Tables", f"{len(real):,}", help=f"plus {len(tables) - len(real)} views" if len(tables) > len(real) else None)
+m2.metric("Rows", f"{int(real['rows'].sum()):,}", help="Exact counts (estimates for tables over 5 million rows)")
+m3.metric("Foreign keys", f"{len(fkeys):,}")
+if not newest.empty:
+    last = pd.Timestamp(newest.iloc[0]["newest"])
+    last = last.tz_convert(data.BANGKOK) if last.tzinfo else last
+    m4.metric("Latest activity", last.strftime("%d %b %H:%M"),
+              help=f"Newest {newest.iloc[0]['column']} in {newest.iloc[0]['table']}, Bangkok time")
+
+diagram_tab, tables_tab, browse_tab, activity_tab = st.tabs(["Diagram", "Tables", "Browse rows", "Activity"])
+
+with diagram_tab:
+    st.caption("Tables with their columns (🔑 primary key) and foreign keys: an arrow points to the table it references.")
+    st.graphviz_chart(source.er_dot(tables, columns, fkeys), width="stretch")
+
+with tables_tab:
+    left, right = st.columns([1, 1.3])
+    with left:
+        st.subheader("Rows per table")
+        counts = real.assign(name=[f"{r.table}" if real["schema"].nunique() == 1 else f"{r.schema}.{r.table}" for r in real.itertuples()])
+        st.altair_chart(
+            alt.Chart(counts)
+            .mark_bar(cornerRadiusTopRight=4, cornerRadiusBottomRight=4, color=BLUE)
+            .encode(
+                y=alt.Y("name:N", sort="-x", title=None),
+                x=alt.X("rows:Q", title="Rows", axis=alt.Axis(format="~s")),
+                tooltip=[alt.Tooltip("rows:Q", title="Rows", format=","), alt.Tooltip("name:N", title="Table")],
+            )
+            .properties(height=alt.Step(26)),
+            width="stretch",
+        )
+    with right:
+        st.subheader("Tables")
+        st.dataframe(
+            tables[["schema", "table", "kind", "rows", "comment"]],
+            hide_index=True, width="stretch",
+            column_config={"rows": st.column_config.NumberColumn("Rows", format="localized")},
+        )
+    picked = st.selectbox("Columns of", names, key="cols_of")
+    s, t = split[picked]
+    st.dataframe(
+        columns[(columns["schema"] == s) & (columns["table"] == t)][["column", "type", "primary_key", "not_null", "generated", "comment"]],
+        hide_index=True, width="stretch",
+        column_config={"primary_key": "Primary key", "not_null": "Required", "generated": "Generated"},
+    )
+
+with browse_tab:
+    b1, b2, b3, b4, b5 = st.columns([1.4, 1.2, 1.4, 1.2, 0.8])
+    busiest = f"{newest.iloc[0]['schema']}.{newest.iloc[0]['table']}" if not newest.empty else names[0]
+    picked = b1.selectbox("Table", names, index=names.index(busiest) if busiest in names else 0, key="browse_table")
+    s, t = split[picked]
+    cols = columns[(columns["schema"] == s) & (columns["table"] == t)]["column"].tolist()
+    times = source.time_columns(columns, s, t)
+    search_col = b2.selectbox("Search in", cols, key="browse_search_col")
+    search_text = b3.text_input("contains", key="browse_search", placeholder="text to find (case-insensitive)")
+    default_order = times[0] if times else cols[0]
+    order_col = b4.selectbox("Sort by", cols, index=cols.index(default_order), key="browse_order")
+    limit = b5.selectbox("Rows", [50, 200, 1000], index=1, key="browse_limit")
+    descending = st.toggle("Newest / largest first", value=True, key="browse_desc")
+    sql = source.browse_sql(s, t, search_column=search_col, search_text=search_text,
+                            order_column=order_col, descending=descending, limit=limit)
+    try:
+        rows = to_bangkok(run(sql))
+        st.caption(f"{len(rows):,} rows shown (times in Bangkok time)")
+        st.dataframe(rows, hide_index=True, width="stretch")
+        st.download_button("Download CSV", rows.to_csv(index=False).encode("utf-8"), file_name=f"{t}.csv", mime="text/csv")
+    except source.SourceUnavailable as exc:
+        st.error(str(exc))
+    with st.expander("SQL sent to Postgres"):
+        st.code(sql, language="sql")
+
+with activity_tab:
+    if newest.empty:
+        st.info("No table with a timestamp or date column to follow.")
+    else:
+        options = [f"{r.schema}.{r.table} · {r.column}" for r in newest.itertuples()]
+        chosen = st.selectbox("Follow", options, key="activity_on", help="Tables with a time column, most recently active first")
+        row = newest.iloc[options.index(chosen)]
+        s, t, c = row["schema"], row["table"], row["column"]
+        type_name = columns[(columns["schema"] == s) & (columns["table"] == t) & (columns["column"] == c)]["type"].iloc[0]
+        try:
+            daily = run(source.daily_sql(s, t, c, type_name, days=30))
+            latest = to_bangkok(run(source.browse_sql(s, t, order_column=c, descending=True, limit=25)))
+        except source.SourceUnavailable as exc:
+            st.error(str(exc))
+            st.stop()
+        today = datetime.now(data.BANGKOK).date()
+        days = pd.DataFrame({"day": pd.date_range(today - timedelta(days=29), today, freq="D")})
+        daily["day"] = pd.to_datetime(daily["day"])
+        days = days.merge(daily, on="day", how="left").fillna({"rows": 0})
+        a1, a2, a3 = st.columns(3)
+        a1.metric("Today", f"{int(days.iloc[-1]['rows']):,}", help=f"Rows in {t} with {c} today (Bangkok time)")
+        a2.metric("Last 7 days", f"{int(days.tail(7)['rows'].sum()):,}")
+        a3.metric("Last 30 days", f"{int(days['rows'].sum()):,}")
+        st.subheader(f"New rows per day: {t}")
+        st.altair_chart(
+            alt.Chart(days)
+            .mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4, color=BLUE, width=alt.RelativeBandSize(0.8))
+            .encode(
+                x=alt.X("yearmonthdate(day):T", title=None, axis=alt.Axis(format="%d %b", labelAngle=0)),
+                y=alt.Y("rows:Q", title="Rows"),
+                tooltip=[alt.Tooltip("rows:Q", title="Rows", format=","), alt.Tooltip("day:T", title="Day", format="%a %d %b %Y")],
+            )
+            .properties(height=260),
+            width="stretch",
+        )
+        st.subheader(f"Newest 25 rows: {t}")
+        st.dataframe(latest, hide_index=True, width="stretch")
+```
+
+**`dashboard/bi.py`**
+
+```python
+"""Cube and Metabase helpers for the dashboard's "Data flow & BI tools" page (hosted copy).
+
+Cube: REST queries signed with CUBEJS_API_SECRET (HS256 JWT, 5-minute expiry). The token's claims
+are Cube's security context, so {"role": "admin"} sees every row and {"rep_id": "REP01"} only
+Boonsom's: the same row-level security Metabase goes through (docker/cube_schema/cube.js).
+Standard library only. Nothing here is configured when running locally; the page says so.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+class BiUnavailable(RuntimeError):
+    pass
+
+
+def cube_configured() -> bool:
+    return bool(os.environ.get("CUBE_API_URL") and os.environ.get("CUBEJS_API_SECRET"))
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def jwt(claims: dict, secret: str, ttl_s: int = 300, now: float | None = None) -> str:
+    payload = dict(claims, iat=int(now or time.time()), exp=int(now or time.time()) + ttl_s)
+    head = _b64(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    body = _b64(json.dumps(payload, separators=(",", ":")).encode())
+    sig = hmac.new(secret.encode(), f"{head}.{body}".encode(), hashlib.sha256).digest()
+    return f"{head}.{body}.{_b64(sig)}"
+
+
+def cube_load(query: dict, security_context: dict, wait_s: float = 20) -> list[dict]:
+    """Rows of a Cube REST query, run with the given security context."""
+    if not cube_configured():
+        raise BiUnavailable("Cube is not configured (CUBE_API_URL / CUBEJS_API_SECRET).")
+    url = os.environ["CUBE_API_URL"].rstrip("/") + "/load?" + urllib.parse.urlencode({"query": json.dumps(query)})
+    token = jwt(security_context, os.environ["CUBEJS_API_SECRET"])
+    deadline = time.monotonic() + wait_s
+    while True:
+        request = urllib.request.Request(url, headers={"Authorization": token})
+        try:
+            with urllib.request.urlopen(request, timeout=wait_s) as response:
+                body = json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:300]
+            raise BiUnavailable(f"Cube refused the query (HTTP {exc.code}): {detail}") from None
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise BiUnavailable(f"Cube is not reachable: {exc}") from None
+        if body.get("error") == "Continue wait" and time.monotonic() < deadline:
+            time.sleep(0.5)
+            continue
+        if "error" in body:
+            raise BiUnavailable(f"Cube error: {body['error']}")
+        return body.get("data", [])
+
+
+def ping(url: str, timeout: float = 4) -> tuple[bool, str]:
+    """(ok, detail) for a health URL: HTTP 200 counts as up."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            return response.status == 200, f"HTTP {response.status}"
+    except urllib.error.HTTPError as exc:
+        return False, f"HTTP {exc.code}"
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return False, str(getattr(exc, "reason", exc))
+
+
+def current_fiscal_year(today) -> int:
+    """October-September, named by the year it ends in: Dec 2026 -> FY2027."""
+    return today.year + (1 if today.month >= 10 else 0)
+```
+
+**`dashboard/flow_page.py`**
+
+```python
+"""Data flow & BI tools page: how data moves from the source to the dashboard, Cube and Metabase,
+with live status, a side-by-side demo of Cube's row-level security, and links to both tools."""
+
+from __future__ import annotations
+
+import os
+import sys
+from datetime import date, datetime
+from pathlib import Path
+
+import altair as alt
+import pandas as pd
+import streamlit as st
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bi  # noqa: E402
+import data  # noqa: E402
+import source  # noqa: E402
+
+BLUE = "#3987e5"
+METABASE_URL = os.environ.get("METABASE_URL")
+CUBE_PLAYGROUND_URL = os.environ.get("CUBE_PLAYGROUND_URL")
+METABASE_INTERNAL = os.environ.get("METABASE_INTERNAL_URL")
+
+st.title("Data flow & BI tools")
+st.caption("Where the numbers come from, whether each step is healthy, and the two BI tools that sit on top.")
+
+
+def bkk(value: str | None) -> str:
+    if not value:
+        return "–"
+    when = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(data.BANGKOK)
+    today = datetime.now(data.BANGKOK).date()
+    return when.strftime("%H:%M") if when.date() == today else when.strftime("%d %b %H:%M")
+
+
+status = data.refresh_status() or {}
+every = status.get("every_min") or 60
+fact_rows = (status.get("rows") or {}).get("fact_sales")
+publish = status.get("publish") or {}
+demo_source = os.environ.get("PGHOST") == "demo-postgres"
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def health() -> dict[str, tuple[bool, str]]:
+    out = {}
+    if METABASE_INTERNAL:
+        out["Metabase"] = bi.ping(METABASE_INTERNAL.rstrip("/") + "/api/health")
+    if bi.cube_configured():
+        base = os.environ["CUBE_API_URL"].split("/cubejs-api")[0]
+        out["Cube"] = bi.ping(base + "/readyz")
+    return out
+
+
+checks = health()
+
+# ---- Pipeline diagram --------------------------------------------------------------------
+def node(name: str, title: str, *details: str) -> str:
+    rows = "".join(f'<tr><td align="left"><font color="#57606a">{d}</font></td></tr>' for d in details if d)
+    return (f'  {name} [label=<<table border="1" cellborder="0" cellpadding="4" bgcolor="#f6f8fa" color="#8c959f">'
+            f'<tr><td align="left" bgcolor="#dbe9fb"><b>{title}</b></td></tr>{rows}</table>>];')
+
+
+def mark(ok: bool | None) -> str:
+    return "" if ok is None else ("✅ " if ok else "⚠️ ")
+
+
+refresh_ok = status.get("ok") if status else None
+cadence = "hourly" if every == 60 else f"every {every:g} min"
+dot = "\n".join([
+    "digraph flow {",
+    '  graph [rankdir=LR, bgcolor="transparent", nodesep=0.3, ranksep=0.45];',
+    '  node [shape=plain, fontname="Helvetica", fontsize=11, fontcolor="#1f2328"];',
+    '  edge [color="#8c959f", fontname="Helvetica", fontsize=9, fontcolor="#8c959f", arrowsize=0.7];',
+    node("feeder", "demo-feeder", "adds 1–2 orders", ":10 :25 :40 :55") if demo_source else "",
+    node("src", "Source PostgreSQL", source.describe(), "read-only login"),
+    node("refresh", "refresher", cadence, f"{mark(refresh_ok)}last run {bkk(status.get('last_attempt'))}"),
+    node("wh", "warehouse.duckdb", "dbt marts (star schema)", f"{fact_rows:,} sales lines" if fact_rows else ""),
+    node("dash", "This dashboard", "Sales page: every row", "Source page: read-only"),
+    node("apg", "analytics-postgres", "marts schema", f"{mark(publish.get('ok') if publish else None)}published {bkk(publish.get('at'))}"),
+    node("cube", "Cube", "semantic layer", "row-level security", f"{mark(checks['Cube'][0])}{checks['Cube'][1]}" if "Cube" in checks else ""),
+    node("mb", "Metabase", "dashboards and questions", f"{mark(checks['Metabase'][0])}{checks['Metabase'][1]}" if "Metabase" in checks else ""),
+    # the feeder sits above the source (same rank), so the main chain stays six boxes wide
+    '  { rank=same; feeder; src; }  feeder -> src [label="insert"];' if demo_source else "",
+    '  src -> refresh [label="extract"];',
+    '  refresh -> wh [label="dbt build"];',
+    '  wh -> dash;',
+    '  src -> dash [style=dashed, label="browse"];',
+    '  wh -> apg [label="publish"];',
+    '  apg -> cube;',
+    '  cube -> mb [label="SQL API"];',
+    "}",
+])
+st.graphviz_chart(dot, width="stretch")
+
+# ---- Status table ------------------------------------------------------------------------
+rows = []
+if status:
+    rows.append(("Refresh", refresh_ok, f"last success {bkk(status.get('last_success'))}, {cadence}"
+                 + (f"; last error: {status.get('error')[:160]}" if status.get("ok") is False and status.get("error") else "")))
+if publish:
+    rows.append(("Publish to analytics-postgres", publish.get("ok"), f"at {bkk(publish.get('at'))}"
+                 + (f"; error: {publish.get('error')[:160]}" if publish.get("error") else "")))
+for name, (ok, detail) in checks.items():
+    rows.append((name, ok, detail))
+if rows:
+    table = pd.DataFrame(rows, columns=["Step", "ok", "Detail"])
+    table.insert(1, "Status", table.pop("ok").map({True: "✅ OK", False: "⚠️ Problem", None: "–"}))
+    st.dataframe(table, hide_index=True, width="stretch")
+else:
+    st.info("No refresh status here: this copy reads a warehouse built by hand (the hosted copy refreshes on a schedule).")
+
+# ---- BI tools ------------------------------------------------------------------------------
+st.header("BI tools")
+t1, t2 = st.columns(2)
+with t1:
+    st.subheader("Metabase")
+    st.markdown(
+        "Dashboards and point-and-click questions, reading **through Cube**. Two logins show row-level security:\n"
+        "- `admin@praponb.com`: every rep (collection *Sales: all reps*)\n"
+        "- `boonsom@praponb.com`: Boonsom's rows only (collection *Boonsom (REP01)*), enforced by Cube\n\n"
+        "The passwords are kept on the server in `deploy/analytics.env` (`MB_ADMIN_PASSWORD`, `MB_REP01_PASSWORD`)."
+    )
+    if METABASE_URL:
+        st.link_button("Open Metabase", METABASE_URL, icon=":material/open_in_new:")
+with t2:
+    st.subheader("Cube")
+    st.markdown(
+        "The semantic layer: measures such as *total revenue* and *order count* are defined once "
+        "(docker/cube_schema/model/sales.yml) and row-level security is applied to every query "
+        "(cube.js). The **Playground** lets you build a query, see the SQL Cube generates, and try a "
+        "security context such as `{\"rep_id\": \"REP01\"}`."
+    )
+    if CUBE_PLAYGROUND_URL:
+        st.link_button("Open Cube Playground", CUBE_PLAYGROUND_URL, icon=":material/open_in_new:")
+
+# ---- Row-level security, live ------------------------------------------------------------------
+st.header("Row-level security, live")
+if not bi.cube_configured():
+    st.info("Cube is not configured here (hosted copy only).")
+    st.stop()
+
+current = bi.current_fiscal_year(date.today())
+fy = st.selectbox("Fiscal year", list(range(current, 2021, -1)), format_func=lambda y: f"FY{y}" + (" (in progress)" if y == current else ""), key="rls_fy")
+st.caption("The same Cube query, *revenue and orders by rep*, sent twice: once as the admin, once with Boonsom's security context. "
+           "Cube adds the filter `rep_id = REP01` itself; the query doesn't ask for it.")
+query = {
+    "measures": ["Sales.total_revenue", "Sales.order_count"],
+    "dimensions": ["SalesReps.rep_name"],
+    "filters": [{"member": "Sales.fiscal_year", "operator": "equals", "values": [str(fy)]}],
+    "order": {"Sales.total_revenue": "desc"},
+}
+
+
+@st.cache_data(ttl=60, show_spinner="Asking Cube…")
+def as_context(context: tuple) -> pd.DataFrame:
+    rows = bi.cube_load(query, dict(context))
+    df = pd.DataFrame(rows, columns=["SalesReps.rep_name", "Sales.total_revenue", "Sales.order_count"])
+    df.columns = ["Rep", "Revenue", "Orders"]
+    return df.astype({"Revenue": float, "Orders": int}) if not df.empty else df
+
+
+contexts = [("As admin: `{\"role\": \"admin\"}`", (("role", "admin"),)),
+            ("As Boonsom: `{\"rep_id\": \"REP01\"}`", (("rep_id", "REP01"),))]
+results = {}
+for label, context in contexts:
+    try:
+        results[label] = as_context(context)
+    except bi.BiUnavailable as exc:
+        results[label] = exc
+top = max((r["Revenue"].max() for r in results.values() if isinstance(r, pd.DataFrame) and not r.empty), default=1.0)
+
+for panel, (label, _) in zip(st.columns(2), contexts):
+    with panel:
+        st.subheader(label)
+        df = results[label]
+        if isinstance(df, Exception):
+            st.error(str(df))
+            continue
+        if df.empty:
+            st.info("No sales in this fiscal year.")
+            continue
+        k1, k2 = st.columns(2)
+        k1.metric("Revenue", f"฿{df['Revenue'].sum():,.0f}")
+        k2.metric("Orders", f"{df['Orders'].sum():,}")
+        st.altair_chart(
+            alt.Chart(df)
+            .mark_bar(cornerRadiusTopRight=4, cornerRadiusBottomRight=4, color=BLUE)
+            .encode(
+                y=alt.Y("Rep:N", sort="-x", title=None),
+                # same scale on both sides, so Boonsom's bar is comparable with the admin view
+                x=alt.X("Revenue:Q", title="THB", axis=alt.Axis(format="~s"), scale=alt.Scale(domain=[0, top])),
+                tooltip=[alt.Tooltip("Revenue:Q", format=",.0f", title="Revenue (THB)"), alt.Tooltip("Rep:N"), alt.Tooltip("Orders:Q")],
+            )
+            .properties(height=alt.Step(28)),
+            width="stretch",
+        )
+```
+
+**`tests/test_dashboard_pages.py`**
+
+```python
+"""Tests for the dashboard's "Source database" and "Data flow & BI tools" pages (dashboard/source.py,
+dashboard/bi.py, source_page.py, flow_page.py). No Postgres, Cube or Metabase needed: the SQL
+builders are checked as text, and the pages are rendered with nothing configured, as locally."""
+
+import base64
+import hashlib
+import hmac
+import json
+import sys
+from datetime import date
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+pytest.importorskip("streamlit")
+from streamlit.testing.v1 import AppTest  # noqa: E402
+
+PROJECT = Path(__file__).resolve().parent.parent
+APP = PROJECT / "dashboard" / "app.py"
+sys.path.insert(0, str(PROJECT / "dashboard"))
+import bi  # noqa: E402
+import source  # noqa: E402
+
+
+def test_browse_sql_quotes_names_and_escapes_search_text():
+    sql = source.browse_sql('we"ird', "orders", search_column="order_number", search_text="SO-25'; DROP TABLE x; --%_",
+                            order_column="ordered_at", descending=True, limit=5000)
+    assert sql.startswith('SELECT * FROM "we""ird"."orders" WHERE "order_number"::text ILIKE ')
+    assert "'%SO-25''; DROP TABLE x; --\\%\\_%'" in sql  # quote doubled, LIKE wildcards escaped
+    assert sql.endswith('ORDER BY "ordered_at" DESC NULLS LAST LIMIT 1000')  # limit capped
+    assert source.browse_sql("s", "t") == 'SELECT * FROM "s"."t" LIMIT 200'
+
+
+def test_counts_skip_views_and_huge_tables():
+    tables = pd.DataFrame({"schema": ["s", "s", "s"], "table": ["a", "v", "big"], "kind": ["table", "view", "table"],
+                           "est_rows": [10, 0, source.EXACT_COUNT_LIMIT + 1]})
+    sql = source.counts_sql(tables)
+    assert sql == "SELECT 's' AS schema, 'a' AS \"table\", count(*)::bigint AS rows FROM \"s\".\"a\""
+    assert source.counts_sql(tables.iloc[1:]) is None
+
+
+def test_schema_filter_and_daily_sql(monkeypatch):
+    monkeypatch.setenv("SOURCE_SCHEMAS", "sales, it's")
+    assert "n.nspname IN ('sales', 'it''s')" in source.tables_sql()
+    day = source.daily_sql("sales", "orders", "ordered_at", "timestamp with time zone", days=30)
+    assert "(\"ordered_at\" AT TIME ZONE 'Asia/Bangkok')::date" in day and "- 30 GROUP BY 1" in day
+    assert '"d"::date' in source.daily_sql("s", "t", "d", "date")
+
+
+def test_er_diagram_has_tables_keys_and_links():
+    tables = pd.DataFrame({"schema": ["sales", "sales"], "table": ["orders", "customers"], "kind": ["table", "table"], "rows": [1200, 50]})
+    columns = pd.DataFrame({
+        "schema": ["sales"] * 3, "table": ["orders", "orders", "customers"],
+        "column": ["order_id", "customer_id", "customer_id"], "type": ["integer", "integer", "integer"],
+        "primary_key": [True, False, True],
+    })
+    fkeys = pd.DataFrame({"schema": ["sales"], "table": ["orders"], "columns": ["customer_id"],
+                          "ref_schema": ["sales"], "ref_table": ["customers"], "ref_columns": ["customer_id"]})
+    dot = source.er_dot(tables, columns, fkeys)
+    assert '"sales.orders" -> "sales.customers" [label="customer_id"]' in dot
+    assert "<b>orders</b>" in dot and "1,200 rows" in dot and "🔑 order_id" in dot
+
+
+def test_jwt_is_hs256_signed_with_the_secret():
+    token = bi.jwt({"rep_id": "REP01"}, "s3cret", ttl_s=300, now=1_000_000)
+    head, body, sig = token.split(".")
+    pad = lambda x: x + "=" * (-len(x) % 4)  # noqa: E731
+    assert json.loads(base64.urlsafe_b64decode(pad(head))) == {"alg": "HS256", "typ": "JWT"}
+    assert json.loads(base64.urlsafe_b64decode(pad(body))) == {"rep_id": "REP01", "iat": 1_000_000, "exp": 1_000_300}
+    expected = hmac.new(b"s3cret", f"{head}.{body}".encode(), hashlib.sha256).digest()
+    assert base64.urlsafe_b64decode(pad(sig)) == expected
+
+
+def test_current_fiscal_year_starts_in_october():
+    assert bi.current_fiscal_year(date(2026, 9, 30)) == 2026
+    assert bi.current_fiscal_year(date(2026, 10, 1)) == 2027
+
+
+@pytest.fixture()
+def unconfigured(monkeypatch, tmp_path):
+    for var in ("PGHOST", "SOURCE_ATTACH", "CUBE_API_URL", "CUBEJS_API_SECRET", "METABASE_URL", "METABASE_INTERNAL_URL"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("DASHBOARD_DUCKDB_PATH", str(tmp_path / "missing.duckdb"))
+
+
+@pytest.mark.parametrize("page, expected", [
+    ("source_page.py", "No source database is configured"),
+    ("flow_page.py", "Cube is not configured"),
+])
+def test_pages_render_without_configuration(unconfigured, page, expected):
+    at = AppTest.from_file(str(APP), default_timeout=60).run()
+    at.switch_page(page).run()
+    assert not at.exception
+    assert any(expected in i.value for i in at.info)
+```
+
 The scheduled refresh job (hosted copy, Section 11.3) and its tests. The tests replace the extract and dbt steps with tiny fake commands:
 
 **`scripts/refresh_warehouse.py`**
@@ -3892,11 +4735,17 @@ Each refresh builds into a staging file next to the live one, checks it, and the
 with an atomic rename. Readers never see a half-built file. If any step fails, the previous
 warehouse stays live, and refresh_status.json records the error.
 
+After a successful swap, REFRESH_PUBLISH_CMD (if set) copies the new marts on, e.g. to the
+Postgres that Cube and Metabase read. A failed publish is logged and recorded under "publish"
+in refresh_status.json, but does not fail the refresh: the dashboard's data is already fresh.
+
 Environment (all optional):
     REFRESH_DATA_DIR     where warehouse.duckdb and refresh_status.json live (default /data)
     REFRESH_EXTRACT_CMD  fills data_lake/ for dbt (default: the mock generator). Swap this for
                          the real source; it runs from the project root.
     REFRESH_DBT_CMD      default "dbt build --profiles-dir ."
+    REFRESH_PUBLISH_CMD  run after each successful swap, with DUCKDB_PATH = the live warehouse
+                         (hosted: python scripts/publish_marts_to_postgres.py). Default: none.
     REFRESH_SEED         a warehouse file to copy in when the data dir has none yet, so the
                          dashboard has data before the first refresh finishes
     REFRESH_EVERY_MIN    minutes between refreshes, aligned to the clock (default 60 = on the hour;
@@ -4061,8 +4910,26 @@ def refresh(directory: Path) -> dict:
             directory, last_attempt=_iso(started), last_success=_iso(_now()), ok=True, error=None,
             duration_s=duration, rows=rows, extract=shlex.join(_extract_cmd()),
         )
-    log(f"refreshed {directory / WAREHOUSE} in {duration}s: {rows}")
-    return status
+        log(f"refreshed {directory / WAREHOUSE} in {duration}s: {rows}")
+        publish(directory)  # still under the lock, so two publishes never overlap
+    return read_status(directory) if os.environ.get("REFRESH_PUBLISH_CMD") else status
+
+
+def publish(directory: Path) -> bool | None:
+    """Run REFRESH_PUBLISH_CMD on the live warehouse. None if not configured, else success."""
+    cmd = os.environ.get("REFRESH_PUBLISH_CMD")
+    if not cmd:
+        return None
+    started = _now()
+    env = os.environ | {"DUCKDB_PATH": str(directory / WAREHOUSE)}
+    try:
+        _run("publish", shlex.split(cmd), env)
+    except RefreshError as exc:
+        write_status(directory, publish={"ok": False, "at": _iso(started), "error": str(exc)[-2000:]})
+        log(f"publish FAILED (the dashboard's data is still fresh): {exc}")
+        return False
+    write_status(directory, publish={"ok": True, "at": _iso(started), "error": None})
+    return True
 
 
 def seconds_until_next(every_min: int, now: float | None = None) -> float:
@@ -4260,6 +5127,29 @@ def test_next_run_is_aligned_to_the_clock():
     top_of_hour = datetime(2026, 12, 2, 1, 0, tzinfo=timezone.utc).timestamp()
     assert rw.seconds_until_next(60, top_of_hour + 15 * 60) == 45 * 60
     assert rw.seconds_until_next(60, top_of_hour) == 60 * 60
+
+
+def test_publish_runs_on_the_live_warehouse_and_failure_keeps_refresh_ok(env, tmp_path, monkeypatch):
+    data_dir, _ = env
+    seen = tmp_path / "published_from.txt"
+    ok_cmd = [sys.executable, "-c", f"import os; open({str(seen)!r}, 'w').write(os.environ['DUCKDB_PATH']); print('published 5 tables')"]
+    monkeypatch.setenv("REFRESH_PUBLISH_CMD", shlex.join(ok_cmd))
+    assert rw.main(["--once"]) == 0
+    assert seen.read_text() == str(data_dir / "warehouse.duckdb")
+    status = json.loads((data_dir / "refresh_status.json").read_text())
+    assert status["ok"] is True and status["publish"]["ok"] is True and status["publish"]["error"] is None
+
+    monkeypatch.setenv("REFRESH_PUBLISH_CMD", shlex.join([sys.executable, "-c", "import sys; print('pg down', file=sys.stderr); sys.exit(1)"]))
+    assert rw.main(["--once"]) == 0  # the warehouse itself refreshed fine
+    status = json.loads((data_dir / "refresh_status.json").read_text())
+    assert status["ok"] is True and status["publish"]["ok"] is False and "pg down" in status["publish"]["error"]
+    assert rw.healthcheck(data_dir, 3)[0] is True
+
+
+def test_no_publish_without_command(env):
+    data_dir, _ = env
+    assert rw.main(["--once"]) == 0
+    assert "publish" not in json.loads((data_dir / "refresh_status.json").read_text())
 ```
 
 The PostgreSQL extract (for real data). It attaches the source **read-only** through libpq's `PG*` variables, so no password is ever put in a connection string. It runs a mapping file (`scripts/postgres_mapping.sql`, specific to each deployment) that must create the views `sales` and `targets`. It then writes the same two files as the mock generator, so dbt and the dashboard don't change. `--inspect` lists the source's tables and columns, never row values. The tests use a DuckDB file in place of Postgres:
@@ -4607,12 +5497,637 @@ def test_real_mapping_on_demo_erp_shape(tmp_path, monkeypatch):
     assert target == ("REP01", "Boonsom", 2027, 1500000.0)
 ```
 
+**Cube and the marts publish (differ from the reference project):** the Cube model counts orders as distinct `order_number` (with `line_count` for lines) and adds `fiscal_year`; the publish script builds the tables in `marts_staging` and swaps them in with one `DO` block (one transaction), then grants read access to `PUBLISH_GRANT_TO`. The hosted refresher runs it after every refresh (`REFRESH_PUBLISH_CMD`); a failed publish is recorded but does not fail the refresh.
+
+**`docker/cube_schema/model/sales.yml`**
+
+```yaml
+cubes:
+  - name: Sales
+    sql_table: marts.fact_sales
+    description: "Sales transactions (grain: one row per order line)"
+
+    joins:
+      - name: SalesReps
+        sql: "{CUBE}.rep_id = {SalesReps}.rep_id"
+        relationship: many_to_one
+
+      - name: Courses
+        sql: "{CUBE}.course_id = {Courses}.course_id"
+        relationship: many_to_one
+
+    measures:
+      - name: total_revenue
+        sql: amount
+        type: sum
+        title: "Total Revenue (THB)"
+        description: "Order line revenue in Thai Baht (quantity x unit price; the hosted source folds discounts into the unit price)"
+
+      - name: order_count
+        sql: order_number
+        type: count_distinct
+        title: "Order Count"
+        description: "Distinct orders (one order can have several lines)"
+
+      - name: line_count
+        sql: order_id
+        type: count_distinct
+        title: "Order Lines"
+
+      - name: total_quantity
+        sql: quantity
+        type: sum
+        title: "Seats / Units Sold"
+
+    dimensions:
+      - name: order_id
+        sql: order_id
+        type: string
+        primary_key: true
+        public: true
+
+      - name: order_number
+        sql: order_number
+        type: string
+        title: "Order"
+
+      - name: sale_date
+        sql: sale_date
+        type: time
+        title: "Sale Date"
+
+      - name: fiscal_year
+        sql: "EXTRACT(YEAR FROM {CUBE}.sale_date) + CASE WHEN EXTRACT(MONTH FROM {CUBE}.sale_date) >= 10 THEN 1 ELSE 0 END"
+        type: number
+        title: "Fiscal Year"
+        description: "October-September, named by the year it ends in (FY2026 = Oct 2025 - Sep 2026)"
+
+      - name: course_id
+        sql: course_id
+        type: string
+
+      - name: rep_id
+        sql: rep_id
+        type: string
+        description: "Sales rep key (row-level security filter)"
+
+      - name: region
+        sql: region
+        type: string
+
+      - name: channel_type
+        sql: channel_type
+        type: string
+        description: "Training delivery channel: Public (individual seats), In-house (corporate), or Hybrid"
+
+  - name: SalesReps
+    sql_table: marts.dim_sales_rep
+    description: "Sales rep dimension"
+
+    dimensions:
+      - name: rep_id
+        sql: rep_id
+        type: string
+        primary_key: true
+        public: true
+
+      - name: rep_name
+        sql: rep_name
+        type: string
+
+  - name: Courses
+    sql_table: marts.dim_course
+    description: "Course dimension"
+
+    dimensions:
+      - name: course_id
+        sql: course_id
+        type: string
+        primary_key: true
+
+      - name: course_name
+        sql: course_name
+        type: string
+
+  - name: SalesTargets
+    sql_table: marts.fact_sales_target
+    description: "Annual sales target per rep and fiscal year (THB)"
+
+    joins:
+      - name: SalesReps
+        sql: "{CUBE}.rep_id = {SalesReps}.rep_id"
+        relationship: many_to_one
+
+    measures:
+      - name: annual_target
+        sql: annual_target
+        type: sum
+        title: "Annual Target (THB)"
+
+    dimensions:
+      - name: target_id
+        sql: target_id
+        type: string
+        primary_key: true
+
+      - name: rep_id
+        sql: rep_id
+        type: string
+
+      - name: fiscal_year
+        sql: fiscal_year
+        type: number
+```
+
+**`scripts/publish_marts_to_postgres.py`**
+
+```python
+"""Copy every table in the DuckDB `marts` schema into Postgres `warehouse.marts`.
+
+This is the data path for Cube and Metabase: dbt builds the star schema in DuckDB, this script
+publishes it to Postgres, and Cube / Metabase read it from there. Used by the local stack
+(docker/) and, after every refresh, by the hosted copy (REFRESH_PUBLISH_CMD in deploy/).
+
+The tables are built in the schema `marts_staging` and then swapped in with one transaction
+(drop `marts`, rename `marts_staging` to `marts`), so readers never see a half-published schema.
+PUBLISH_GRANT_TO (optional) names a role that gets read access to the new schema, e.g. Cube's.
+
+Usage (after `dbt build` and `docker compose up -d`):
+    uv run python scripts/publish_marts_to_postgres.py            # publish
+    uv run python scripts/publish_marts_to_postgres.py --dry-run  # list tables only
+
+Connection: PG_DSN, or POSTGRES_USER / POSTGRES_PASSWORD (+ optional PGHOST, PGPORT,
+PGDATABASE). The values in docker/.env are read automatically if present.
+Needs network access once to install DuckDB's postgres extension (unless it is already in
+DUCKDB_EXTENSION_DIRECTORY, as in the hosted image).
+Close other writers of warehouse.duckdb first (it is attached read-only).
+"""
+
+import argparse
+import os
+import re
+import sys
+from pathlib import Path
+
+import duckdb
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _sql_str(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _ident(value: str) -> str:
+    return '"' + value.replace('"', '""') + '"'
+
+
+def _load_docker_env() -> None:
+    env_file = ROOT / "docker" / ".env"
+    if not env_file.exists():
+        return
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+
+
+def _pg_dsn() -> str:
+    if os.environ.get("PG_DSN"):
+        return os.environ["PG_DSN"]
+    user = os.environ.get("POSTGRES_USER")
+    password = os.environ.get("POSTGRES_PASSWORD")
+    if not user or not password:
+        raise SystemExit("Set PG_DSN or POSTGRES_USER/POSTGRES_PASSWORD (see docker/.env.example).")
+    host = os.environ.get("PGHOST", "127.0.0.1")
+    port = os.environ.get("PGPORT", "5432")
+    dbname = os.environ.get("PGDATABASE", "warehouse")
+    return f"host={host} port={port} dbname={dbname} user={user} password={password}"
+
+
+def _redact(text: str) -> str:
+    """Hide passwords in error text (DuckDB echoes the whole connection string on failure)."""
+    text = re.sub(r"(password\s*=\s*)('[^']*'|[^\s'\"]+)", r"\1***", text, flags=re.IGNORECASE)
+    text = re.sub(r"(postgres(?:ql)?://[^:/@\s]+:)[^@\s]+@", r"\1***@", text)
+    password = os.environ.get("POSTGRES_PASSWORD")
+    return text.replace(password, "***") if password else text
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--dry-run", action="store_true", help="List marts tables without connecting to Postgres")
+    args = parser.parse_args()
+
+    duckdb_path = Path(os.environ.get("DUCKDB_PATH") or ROOT / "warehouse.duckdb").resolve()
+    if not duckdb_path.exists():
+        raise SystemExit(f"{duckdb_path} not found. Run dbt (or run_dbt_models) first.")
+
+    ext_dir = os.environ.get("DUCKDB_EXTENSION_DIRECTORY")  # hosted image: preinstalled, read-only fs
+    con = duckdb.connect(":memory:", config={"extension_directory": ext_dir} if ext_dir else {})
+    try:
+        con.execute(f"ATTACH {_sql_str(str(duckdb_path))} AS wh (READ_ONLY)")
+        tables = [
+            r[0]
+            for r in con.execute(
+                "SELECT table_name FROM duckdb_tables() "
+                "WHERE database_name = 'wh' AND schema_name = 'marts' ORDER BY table_name"
+            ).fetchall()
+        ]
+        if not tables:
+            raise SystemExit("No tables found in schema 'marts'. Build the marts first.")
+        print(f"marts tables in {duckdb_path.name}: {', '.join(tables)}")
+        if args.dry_run:
+            return
+
+        _load_docker_env()
+        try:
+            con.execute("LOAD postgres")
+        except duckdb.Error:
+            con.execute("INSTALL postgres")
+            con.execute("LOAD postgres")
+        try:
+            con.execute(f"ATTACH {_sql_str(_pg_dsn())} AS pg (TYPE postgres)")
+        except duckdb.Error as exc:
+            # `from None`: the chained traceback would print the DSN, password included
+            raise SystemExit(
+                f"Could not connect to Postgres: {_redact(str(exc))}\n"
+                "Is the stack running? docker compose -f docker/docker-compose.yml up -d"
+            ) from None
+        try:
+            counts = {}
+            con.execute("CALL postgres_execute('pg', 'DROP SCHEMA IF EXISTS marts_staging CASCADE')")
+            con.execute("CALL postgres_clear_cache()")
+            con.execute("CREATE SCHEMA pg.marts_staging")
+            for table in tables:
+                con.execute(f"CREATE TABLE pg.marts_staging.{_ident(table)} AS SELECT * FROM wh.marts.{_ident(table)}")
+                counts[table] = con.execute(f"SELECT count(*) FROM pg.marts_staging.{_ident(table)}").fetchone()[0]
+            # One DO block = one statement = one transaction in Postgres: readers see the old marts
+            # or the new ones, never neither.
+            swap = "DROP SCHEMA IF EXISTS marts CASCADE; ALTER SCHEMA marts_staging RENAME TO marts;"
+            grant_to = os.environ.get("PUBLISH_GRANT_TO")
+            if grant_to:
+                role = _ident(grant_to)
+                swap += f" GRANT USAGE ON SCHEMA marts TO {role}; GRANT SELECT ON ALL TABLES IN SCHEMA marts TO {role};"
+            con.execute(f"CALL postgres_execute('pg', {_sql_str(f'DO $swap$ BEGIN {swap} END $swap$')})")
+            for table, count in counts.items():
+                print(f"  published marts.{table}: {count} rows")
+            print(f"published {len(counts)} tables to Postgres schema marts (fact_sales: {counts.get('fact_sales', 0)} rows)")
+        except duckdb.Error as exc:
+            raise SystemExit(f"Publishing failed: {_redact(str(exc))}") from None
+    finally:
+        con.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
+Metabase setup (idempotent, standard library only; run by the `metabase-setup` service on every deploy):
+
+**`scripts/setup_metabase.py`**
+
+```python
+"""Set up the hosted Metabase (agentic-metabase.praponb.com) for the demo. Idempotent.
+
+Run by the one-shot `metabase-setup` service in deploy/docker-compose.yml on every deploy:
+    python scripts/setup_metabase.py
+
+What it makes sure exists (looked up by name, created if missing, updated if present):
+  * the admin account (first run only: Metabase's setup wizard, done through the API)
+  * two connections to Cube's SQL API (Postgres protocol, cube:15432 inside the Compose network):
+      "Sales via Cube (all reps)"     Cube user `admin`: every row
+      "Sales via Cube (Boonsom only)" Cube user `rep01`: Cube's row-level security keeps REP01 rows
+  * the group "Rep: Boonsom (REP01)" and the user Boonsom in it
+  * two collections with the same starter questions and dashboard, one per connection
+  * permissions: Boonsom's group may query only the Boonsom connection and see only its collection;
+    "All Users" may not query either connection or see either collection. Admins see everything.
+Then it logs in as Boonsom and checks that the restriction holds (exit 1 if it doesn't).
+
+Environment: MB_URL (default http://metabase:3000), MB_ADMIN_PASSWORD, MB_REP01_PASSWORD,
+CUBE_SQL_ADMIN_PASSWORD, CUBE_SQL_REP01_PASSWORD; optional MB_ADMIN_EMAIL, MB_REP01_EMAIL,
+CUBE_SQL_HOST, CUBE_SQL_PORT. Passwords are never printed. Standard library only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+MB_URL = os.environ.get("MB_URL", "http://metabase:3000").rstrip("/")
+ADMIN_EMAIL = os.environ.get("MB_ADMIN_EMAIL", "admin@praponb.com")
+REP_EMAIL = os.environ.get("MB_REP01_EMAIL", "boonsom@praponb.com")
+CUBE_HOST = os.environ.get("CUBE_SQL_HOST", "cube")
+CUBE_PORT = int(os.environ.get("CUBE_SQL_PORT", "15432"))
+
+ADMIN_DB = "Sales via Cube (all reps)"
+REP_DB = "Sales via Cube (Boonsom only)"
+REP_GROUP = "Rep: Boonsom (REP01)"
+ADMIN_COLLECTION = "Sales: all reps (via Cube)"
+REP_COLLECTION = "Boonsom (REP01): own sales only (via Cube)"
+ADMIN_DASHBOARD = "Sales overview: all reps"
+REP_DASHBOARD = "Sales overview: Boonsom only"
+
+# Current fiscal year (October-September, named by its end year): Oct 2026 + 3 months = Jan 2027.
+CURRENT_FY = "EXTRACT(YEAR FROM NOW() + INTERVAL '3 months')"
+
+# Starter questions: native SQL for Cube's SQL API (MEASURE() = a Cube measure). The same SQL runs on
+# both connections; Cube's row-level security decides which rows each one sees.
+# (name, sql, display, visualization_settings, (col, row, width, height) on the 24-column grid)
+QUESTIONS = [
+    ("Revenue, current fiscal year",
+     f"SELECT MEASURE(total_revenue) AS \"Revenue (THB)\" FROM Sales WHERE fiscal_year = {CURRENT_FY}",
+     "scalar", {"scalar.prefix": "฿ ", "scalar.compact_primary_number": False}, (0, 0, 6, 3)),
+    ("Orders, current fiscal year",
+     f"SELECT MEASURE(order_count) AS \"Orders\" FROM Sales WHERE fiscal_year = {CURRENT_FY}",
+     "scalar", {}, (6, 0, 6, 3)),
+    ("Seats sold, current fiscal year",
+     f"SELECT MEASURE(total_quantity) AS \"Seats\" FROM Sales WHERE fiscal_year = {CURRENT_FY}",
+     "scalar", {}, (12, 0, 6, 3)),
+    ("Target, current fiscal year",
+     f"SELECT MEASURE(annual_target) AS \"Target (THB)\" FROM SalesTargets WHERE fiscal_year = {CURRENT_FY}",
+     "scalar", {"scalar.prefix": "฿ ", "scalar.compact_primary_number": False}, (18, 0, 6, 3)),
+    ("Revenue by month",
+     "SELECT DATE_TRUNC('month', sale_date) AS \"Month\", MEASURE(total_revenue) AS \"Revenue (THB)\" "
+     "FROM Sales GROUP BY 1 ORDER BY 1",
+     "line", {"graph.dimensions": ["Month"], "graph.metrics": ["Revenue (THB)"]}, (0, 3, 12, 7)),
+    ("Revenue and orders by fiscal year",
+     "SELECT CAST(fiscal_year AS INTEGER) AS \"Fiscal year\", MEASURE(total_revenue) AS \"Revenue (THB)\", "
+     "MEASURE(order_count) AS \"Orders\" FROM Sales GROUP BY 1 ORDER BY 1",
+     "bar", {"graph.dimensions": ["Fiscal year"], "graph.metrics": ["Revenue (THB)"], "graph.x_axis.scale": "ordinal"},
+     (12, 3, 12, 7)),
+    ("Revenue by rep, current fiscal year",
+     "SELECT SalesReps.rep_name AS \"Rep\", MEASURE(Sales.total_revenue) AS \"Revenue (THB)\" "
+     f"FROM Sales CROSS JOIN SalesReps WHERE Sales.fiscal_year = {CURRENT_FY} GROUP BY 1 ORDER BY 2 DESC",
+     "row", {"graph.dimensions": ["Rep"], "graph.metrics": ["Revenue (THB)"]}, (0, 10, 8, 7)),
+    ("Revenue by course, current fiscal year",
+     "SELECT Courses.course_name AS \"Course\", MEASURE(Sales.total_revenue) AS \"Revenue (THB)\" "
+     f"FROM Sales CROSS JOIN Courses WHERE Sales.fiscal_year = {CURRENT_FY} GROUP BY 1 ORDER BY 2 DESC",
+     "row", {"graph.dimensions": ["Course"], "graph.metrics": ["Revenue (THB)"]}, (8, 10, 8, 7)),
+    ("Revenue by channel, current fiscal year",
+     "SELECT channel_type AS \"Channel\", MEASURE(total_revenue) AS \"Revenue (THB)\" "
+     f"FROM Sales WHERE fiscal_year = {CURRENT_FY} GROUP BY 1 ORDER BY 2 DESC",
+     "pie", {"pie.dimension": "Channel", "pie.metric": "Revenue (THB)"}, (16, 10, 8, 7)),
+]
+
+
+class SetupError(RuntimeError):
+    pass
+
+
+def _secrets() -> list[str]:
+    names = ("MB_ADMIN_PASSWORD", "MB_REP01_PASSWORD", "CUBE_SQL_ADMIN_PASSWORD", "CUBE_SQL_REP01_PASSWORD")
+    return [os.environ[n] for n in names if os.environ.get(n)]
+
+
+def redact(text: str) -> str:
+    for secret in _secrets():
+        text = text.replace(secret, "***")
+    return text
+
+
+def need(name: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        raise SetupError(f"{name} is not set")
+    return value
+
+
+def log(message: str) -> None:
+    print(f"metabase-setup: {message}", flush=True)
+
+
+class Api:
+    def __init__(self, base: str):
+        self.base = base
+        self.session: str | None = None
+
+    def call(self, method: str, path: str, body: object | None = None, ok_codes: tuple[int, ...] = ()):
+        """JSON request. Raises SetupError on HTTP errors, except codes in ok_codes, which are
+        returned as ("http-error", code) so callers can check for an expected refusal."""
+        headers = {"Content-Type": "application/json"}
+        if self.session:
+            headers["X-Metabase-Session"] = self.session
+        data = json.dumps(body).encode() if body is not None else None
+        request = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=180) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code in ok_codes:
+                return ("http-error", exc.code)
+            detail = exc.read().decode("utf-8", "replace")[:600]
+            raise SetupError(f"{method} {path}: HTTP {exc.code}: {redact(detail)}") from None
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise SetupError(f"{method} {path}: {exc}") from None
+        return json.loads(raw) if raw else None
+
+    def login(self, email: str, password: str) -> None:
+        self.session = None
+        self.session = self.call("POST", "/api/session", {"username": email, "password": password})["id"]
+
+
+def wait_until_ready(api: Api, minutes: float = 10) -> None:
+    deadline = time.monotonic() + minutes * 60
+    while True:
+        try:
+            if (api.call("GET", "/api/health") or {}).get("status") == "ok":
+                return
+        except SetupError:
+            pass
+        if time.monotonic() > deadline:
+            raise SetupError(f"Metabase at {api.base} not ready after {minutes:g} min")
+        time.sleep(5)
+
+
+def ensure_admin(api: Api, password: str) -> None:
+    props = api.call("GET", "/api/session/properties")
+    if not props.get("has-user-setup"):
+        api.call("POST", "/api/setup", {
+            "token": props["setup-token"],
+            "user": {"first_name": "Admin", "last_name": "(demo)", "email": ADMIN_EMAIL,
+                     "password": password, "site_name": "Agentic Analytics"},
+            "prefs": {"site_name": "Agentic Analytics", "site_locale": "en", "allow_tracking": False},
+        })
+        log(f"created the admin account {ADMIN_EMAIL}")
+    api.login(ADMIN_EMAIL, password)
+    for key, value in (("report-timezone", "Asia/Bangkok"), ("enable-public-sharing", False), ("site-name", "Agentic Analytics")):
+        api.call("PUT", f"/api/setting/{key}", {"value": value})
+
+
+def ensure_database(api: Api, name: str, user: str, password: str) -> int:
+    details = {"host": CUBE_HOST, "port": CUBE_PORT, "dbname": "db", "user": user, "password": password,
+               "ssl": False, "tunnel-enabled": False, "advanced-options": False}
+    existing = {d["name"]: d for d in api.call("GET", "/api/database")["data"]}
+    if name in existing:
+        db_id = existing[name]["id"]
+        api.call("PUT", f"/api/database/{db_id}", {"details": details})  # keeps the password current
+    else:
+        db_id = api.call("POST", "/api/database", {"engine": "postgres", "name": name, "details": details,
+                                                   "is_full_sync": True})["id"]
+        log(f"connected '{name}' (Cube SQL user {user})")
+    api.call("POST", f"/api/database/{db_id}/sync_schema")
+    return db_id
+
+
+def ensure_group(api: Api, name: str) -> int:
+    groups = {g["name"]: g["id"] for g in api.call("GET", "/api/permissions/group")}
+    if name in groups:
+        return groups[name]
+    log(f"created group '{name}'")
+    return api.call("POST", "/api/permissions/group", {"name": name})["id"]
+
+
+def ensure_user(api: Api, email: str, first: str, last: str, password: str, group_id: int) -> int:
+    users = {u["email"].lower(): u for u in api.call("GET", "/api/user?status=all")["data"]}
+    user = users.get(email.lower())
+    if user is None:
+        user = api.call("POST", "/api/user", {"first_name": first, "last_name": last, "email": email})
+        log(f"created user {email}")
+    elif not user.get("is_active", True):
+        api.call("PUT", f"/api/user/{user['id']}/reactivate")
+    user_id = user["id"]
+    api.call("PUT", f"/api/user/{user_id}/password", {"password": password})
+    memberships = api.call("GET", "/api/permissions/membership").get(str(user_id), [])
+    if group_id not in {m["group_id"] for m in memberships}:
+        api.call("POST", "/api/permissions/membership", {"group_id": group_id, "user_id": user_id})
+    return user_id
+
+
+def ensure_collection(api: Api, name: str, description: str) -> int:
+    for c in api.call("GET", "/api/collection"):
+        if c.get("name") == name and not c.get("personal_owner_id") and not c.get("archived") and c.get("id") != "root":
+            return c["id"]
+    log(f"created collection '{name}'")
+    return api.call("POST", "/api/collection", {"name": name, "description": description, "parent_id": None})["id"]
+
+
+def _items(api: Api, collection_id: int, model: str) -> dict[str, int]:
+    data = api.call("GET", f"/api/collection/{collection_id}/items?models={model}")
+    rows = data["data"] if isinstance(data, dict) else data
+    return {r["name"]: r["id"] for r in rows}
+
+
+def ensure_dashboard(api: Api, collection_id: int, db_id: int, name: str, description: str) -> tuple[int, list[int]]:
+    cards = _items(api, collection_id, "card")
+    card_ids, dashcards = [], []
+    for i, (title, sql, display, viz, (col, row, width, height)) in enumerate(QUESTIONS):
+        body = {
+            "name": title, "display": display, "visualization_settings": viz, "collection_id": collection_id,
+            "dataset_query": {"type": "native", "native": {"query": sql, "template-tags": {}}, "database": db_id},
+        }
+        if title in cards:
+            card_id = cards[title]
+            api.call("PUT", f"/api/card/{card_id}", body)
+        else:
+            card_id = api.call("POST", "/api/card", body)["id"]
+        card_ids.append(card_id)
+        dashcards.append({"id": -(i + 1), "card_id": card_id, "col": col, "row": row, "size_x": width,
+                          "size_y": height, "series": [], "parameter_mappings": [], "visualization_settings": {}})
+    dashboards = _items(api, collection_id, "dashboard")
+    if name in dashboards:
+        dash_id = dashboards[name]
+    else:
+        dash_id = api.call("POST", "/api/dashboard", {"name": name, "description": description,
+                                                      "collection_id": collection_id})["id"]
+        log(f"created dashboard '{name}'")
+    api.call("PUT", f"/api/dashboard/{dash_id}", {"dashcards": dashcards, "tabs": [], "description": description})
+    return dash_id, card_ids
+
+
+def set_permissions(api: Api, all_users: int, rep_group: int, admin_db: int, rep_db: int,
+                    admin_coll: int, rep_coll: int) -> None:
+    graph = api.call("GET", "/api/permissions/graph")
+    no_queries = {"view-data": "unrestricted", "create-queries": "no"}
+    full = {"view-data": "unrestricted", "create-queries": "query-builder-and-native"}
+    groups = {
+        str(all_users): {str(admin_db): no_queries, str(rep_db): no_queries},
+        str(rep_group): {str(admin_db): no_queries, str(rep_db): full},
+    }
+    api.call("PUT", "/api/permissions/graph", {"revision": graph["revision"], "groups": groups})
+
+    cgraph = api.call("GET", "/api/collection/graph")
+    cgroups = {
+        str(all_users): {"root": "none", str(admin_coll): "none", str(rep_coll): "none"},
+        str(rep_group): {"root": "none", str(admin_coll): "none", str(rep_coll): "read"},
+    }
+    api.call("PUT", "/api/collection/graph", {"revision": cgraph["revision"], "groups": cgroups})
+
+
+def verify_rep(rep_password: str, admin_db: int, admin_coll: int, rep_coll: int, rep_card: int) -> list[str]:
+    """Log in as Boonsom and check what that account can and cannot reach."""
+    api = Api(MB_URL)
+    api.login(REP_EMAIL, rep_password)
+    problems = []
+    if api.call("GET", f"/api/collection/{admin_coll}", ok_codes=(403,)) != ("http-error", 403):
+        problems.append("Boonsom can open the all-reps collection")
+    if api.call("GET", f"/api/collection/{rep_coll}", ok_codes=(403,)) == ("http-error", 403):
+        problems.append("Boonsom cannot open their own collection")
+    probe = {"database": admin_db, "type": "native", "native": {"query": "SELECT MEASURE(total_revenue) FROM Sales"}}
+    result = api.call("POST", "/api/dataset", probe, ok_codes=(202, 403))
+    if not (result == ("http-error", 403) or (isinstance(result, dict) and result.get("status") == "failed")):
+        problems.append("Boonsom can query the all-reps connection")
+    rows = api.call("POST", f"/api/card/{rep_card}/query", {}, ok_codes=(202,))
+    reps = {r[0] for r in rows.get("data", {}).get("rows", [])} if isinstance(rows, dict) else set()
+    if reps != {"Boonsom"}:
+        problems.append(f"Boonsom's 'Revenue by rep' shows {sorted(reps) or 'nothing'} instead of only Boonsom")
+    return problems
+
+
+def main() -> int:
+    try:
+        admin_pw, rep_pw = need("MB_ADMIN_PASSWORD"), need("MB_REP01_PASSWORD")
+        cube_admin_pw, cube_rep_pw = need("CUBE_SQL_ADMIN_PASSWORD"), need("CUBE_SQL_REP01_PASSWORD")
+        api = Api(MB_URL)
+        wait_until_ready(api)
+        ensure_admin(api, admin_pw)
+        admin_db = ensure_database(api, ADMIN_DB, "admin", cube_admin_pw)
+        rep_db = ensure_database(api, REP_DB, "rep01", cube_rep_pw)
+
+        groups = {g["name"]: g["id"] for g in api.call("GET", "/api/permissions/group")}
+        all_users = groups["All Users"]
+        rep_group = ensure_group(api, REP_GROUP)
+        ensure_user(api, REP_EMAIL, "Boonsom", "(REP01)", rep_pw, rep_group)
+
+        admin_coll = ensure_collection(api, ADMIN_COLLECTION, "Every rep's sales, through Cube as the admin user.")
+        rep_coll = ensure_collection(api, REP_COLLECTION,
+                                     "The same questions through Cube as rep01: row-level security keeps only REP01 rows.")
+        ensure_dashboard(api, admin_coll, admin_db, ADMIN_DASHBOARD,
+                         "All reps. Same questions as the Boonsom dashboard; Cube decides which rows each sees.")
+        _, rep_cards = ensure_dashboard(api, rep_coll, rep_db, REP_DASHBOARD,
+                                        "Cube SQL user rep01: only Boonsom's (REP01) rows, enforced by Cube.")
+        set_permissions(api, all_users, rep_group, admin_db, rep_db, admin_coll, rep_coll)
+
+        by_rep = [i for i, q in enumerate(QUESTIONS) if q[0].startswith("Revenue by rep")][0]
+        problems = verify_rep(rep_pw, admin_db, admin_coll, rep_coll, rep_cards[by_rep])
+    except SetupError as exc:
+        log(f"FAILED: {exc}")
+        return 1
+    if problems:
+        for p in problems:
+            log(f"CHECK FAILED: {p}")
+        return 1
+    log(f"ok: admin {ADMIN_EMAIL}, rep {REP_EMAIL}; Boonsom sees only REP01 rows and only their own collection")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
 ### 11.3 Hosting (Docker + Cloudflare Tunnel + Cloudflare Access)
 
 ```text
-browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel container ─► dashboard:8501
-                                                                                     │ reads (read-only)
-refresher (every 15 min: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse`
+browser ─► Cloudflare Access (login) ─► Cloudflare Tunnel ─► tunnel ─┬─► dashboard:8501   agentic-dashboard
+                                                                     ├─► metabase:3000    agentic-metabase
+                                                                     └─► cube:4000        agentic-cube (Playground)
+source Postgres ─► refresher (every 15 min: extract ─► dbt build ─► validate ─► atomic swap) ─► volume `warehouse` ─► dashboard
+                                   └─► publish marts ─► analytics-postgres ─► cube (RLS) ─► metabase (SQL API: admin / rep01)
 ```
 
 The data lives in the `warehouse` volume, so it survives redeploys. On first start the refresher seeds the volume with the warehouse built into its image, then refreshes every 15 minutes, at :00, :15, :30 and :45 Bangkok time (`REFRESH_EVERY_MIN`). The extract step reads PostgreSQL (`REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py`). Until a real database is connected, that is **`demo-postgres`**: a mock training-company ERP, loaded once when its volume is created. It holds about 50,000 order lines in 26,652 orders, from 3 January 2022 to 30 November 2026, with 500 customers, 8 reps and 10 courses. Reps join and leave and courses launch and retire over time; the generator only uses reps employed and courses on sale on each order's date. The **`demo-feeder`** service calls `sales.add_demo_orders()` 5 minutes before each refresh (:10, :25, :40 and :55), adding 1–2 orders, so every refresh shows new data. Its `FEED_*` settings control the timing and the number of orders. The database is reachable only on the server's `127.0.0.1:55432`, for psql or DBeaver over an SSH tunnel.
@@ -4624,6 +6139,7 @@ The data lives in the `warehouse` volume, so it survives redeploys. On first sta
   2. Run `docker compose exec refresher python scripts/extract_postgres.py --inspect`.
   3. Adapt `scripts/postgres_mapping.sql`.
   4. Remove the `demo-postgres` and `demo-feeder` services and the refresher's `depends_on`, then deploy.
+- **Metabase and Cube:** `analytics-postgres` holds the published marts (database `warehouse`, owner `marts_writer`, read by `cube_reader`) and Metabase's settings (`metabase_app`, owner `metabase`); it has no host port. Cube runs in dev mode so its Playground is available at `agentic-cube`, behind Cloudflare Access; its SQL API (`cube:15432`) is reachable only inside the Compose network. `metabase-setup` creates the admin (`admin@praponb.com`) and Boonsom (`boonsom@praponb.com`) accounts, both Cube connections, the group, permissions, two collections and two starter dashboards with the same nine questions, then checks Boonsom's restrictions. Their secrets live in `deploy/analytics.env` on the server (mode 600; `deploy.sh` adds any missing key with a random value and never changes an existing one). Read a Metabase password on the server with `grep MB_ADMIN_PASSWORD ~/agentic-dashboard/deploy/analytics.env`.
 - **Date range:** `dim_date` covers fiscal years FY2020–FY2035 (1 October 2019 to 30 September 2035). Sales outside that range fail the `fact_sales` → `dim_date` relationships test, so the refresh stops instead of silently dropping rows.
 
 **`deploy/demo-postgres/01_schema.sql`**
@@ -4944,16 +6460,46 @@ REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA sales FROM PUBLIC;  -- only the feeder
 SQL
 ```
 
+**`deploy/analytics-postgres/01_init.sh`**
+
+```bash
+#!/bin/sh
+# analytics-postgres: holds the published marts (database `warehouse`, read by Cube) and Metabase's
+# own settings (database `metabase_app`). Runs once, when the volume is created.
+#   marts_writer  owns `warehouse`; the refresher publishes the marts with it after each refresh
+#   cube_reader   read-only on the marts (grants are renewed by every publish)
+#   metabase      owns `metabase_app` only
+# Passwords come from deploy/analytics.env through docker-compose.yml and are never printed.
+set -eu
+
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres \
+  -v marts_pw="$MARTS_WRITER_PASSWORD" -v cube_pw="$CUBE_READER_PASSWORD" -v mb_pw="$METABASE_DB_PASSWORD" <<'SQL'
+CREATE ROLE marts_writer LOGIN PASSWORD :'marts_pw';
+CREATE ROLE cube_reader LOGIN PASSWORD :'cube_pw';
+CREATE ROLE metabase LOGIN PASSWORD :'mb_pw';
+
+CREATE DATABASE warehouse OWNER marts_writer;
+REVOKE ALL ON DATABASE warehouse FROM PUBLIC;
+GRANT CONNECT ON DATABASE warehouse TO cube_reader;
+
+-- Created last: the healthcheck waits for it, so a half-finished init never reports healthy.
+CREATE DATABASE metabase_app OWNER metabase;
+REVOKE ALL ON DATABASE metabase_app FROM PUBLIC;
+SQL
+
+echo "analytics-postgres: roles and databases created"
+```
+
 The hostname, server and tunnel ID below are this deployment's values (`agentic-dashboard.praponb.com`, `prapon@192.168.1.49`); replace them for your own. Order matters: **create the Access application before the DNS record**, so the hostname is never reachable without a login.
 
-1. **Access:** Cloudflare Zero Trust → Access → Applications → Self-hosted, destination `<hostname>`, policy *Allow* with *Include → Emails = <you>*.
+1. **Access:** Cloudflare Zero Trust → Access → Applications → Self-hosted, destinations `<hostname>`, `agentic-metabase.<domain>` and `agentic-cube.<domain>` (one application, three public hostnames), policy *Allow* with *Include → Emails = <you>*.
 2. **Tunnel and DNS** (from a machine where `cloudflared tunnel login` was run):
    ```bash
    cloudflared tunnel create --credentials-file deploy/cloudflared/<id>.json agentic-dashboard
-   cloudflared tunnel --config deploy/cloudflared/config.yml route dns <id> <hostname>
+   cloudflared tunnel --config deploy/cloudflared/config.yml route dns <id> <hostname>   # once per hostname
    ```
    Put the ID into `deploy/cloudflared/config.yml`. Keep the credentials file out of git. Always pass `--config` and the ID: if `~/.cloudflared/config.yml` names another tunnel, `route dns <name> <host>` routes to *that* tunnel.
-3. **Deploy:** `deploy/deploy.sh` copies the project to the server (no venv, data or secrets), sends the credentials file with mode 600, builds the images and starts the five containers (`demo-postgres`, `demo-feeder`, `refresher`, `dashboard`, `tunnel`). Re-run it to update. To refresh outside the schedule: `docker compose exec refresher python scripts/refresh_warehouse.py --once`.
+3. **Deploy:** `deploy/deploy.sh` copies the project to the server (no venv, data or secrets), sends the credentials file with mode 600, builds the images and starts the services: `demo-postgres`, `demo-feeder`, `refresher`, `dashboard`, `analytics-postgres`, `cubestore`, `cube`, `metabase`, the one-shot `metabase-setup`, and `tunnel`. After changing the tunnel's `config.yml`, run `docker compose restart tunnel`. Re-run it to update. To refresh outside the schedule: `docker compose exec refresher python scripts/refresh_warehouse.py --once`.
 
 **`Dockerfile.dashboard`**
 
@@ -5009,7 +6555,8 @@ RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin refresher \
  && chmod -R a+rX /opt/duckdb_extensions
 # ^ the root filesystem is read-only at run time, so the extract writes data_lake/ into /tmp,
 #   and DuckDB's postgres extension (scripts/extract_postgres.py) is installed here at build time
-COPY scripts/refresh_warehouse.py scripts/extract_postgres.py scripts/publish_marts_to_postgres.py scripts/postgres_mapping.sql scripts/
+COPY scripts/refresh_warehouse.py scripts/extract_postgres.py scripts/publish_marts_to_postgres.py scripts/setup_metabase.py \
+     scripts/postgres_mapping.sql scripts/
 ENV PATH=/opt/dbt-venv/bin:$PATH \
     HOME=/tmp \
     TZ=Asia/Bangkok \
@@ -5030,10 +6577,17 @@ FROM base AS deps
 RUN UV_PROJECT_ENVIRONMENT=/app/.venv uv sync --frozen --no-dev --only-group dashboard
 
 
+FROM deps AS pgext
+# DuckDB's postgres extension for the "Source database" page (read-only filesystem at run time).
+RUN /app/.venv/bin/python -c "import duckdb; duckdb.connect(config={'extension_directory': '/opt/duckdb_extensions'}).install_extension('postgres')" \
+ && chmod -R a+rX /opt/duckdb_extensions
+
+
 FROM python:3.12.13-slim AS runtime
 RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin dashboard
 WORKDIR /app
 COPY --from=deps /app/.venv /app/.venv
+COPY --from=pgext /opt/duckdb_extensions /opt/duckdb_extensions
 COPY --from=warehouse --chmod=444 /app/warehouse.duckdb /app/warehouse.duckdb
 COPY dashboard/ dashboard/
 COPY .streamlit/ .streamlit/
@@ -5043,6 +6597,7 @@ ENV PATH=/app/.venv/bin:$PATH \
     TZ=Asia/Bangkok \
     PYTHONDONTWRITEBYTECODE=1 \
     DASHBOARD_DUCKDB_PATH=/app/warehouse.duckdb \
+    DUCKDB_EXTENSION_DIRECTORY=/opt/duckdb_extensions \
     STREAMLIT_SERVER_ADDRESS=0.0.0.0 \
     STREAMLIT_SERVER_PORT=8501 \
     STREAMLIT_BROWSER_SERVER_ADDRESS=agentic-dashboard.praponb.com \
@@ -5082,13 +6637,20 @@ tests/
 ```yaml
 name: agentic-dashboard
 
-# Sales dashboard at https://agentic-dashboard.praponb.com
+# Sales dashboard at https://agentic-dashboard.praponb.com, plus Metabase and Cube:
 #   refresher: rebuilds the warehouse every 15 min (extract -> dbt build -> validate -> atomic swap)
-#              into the `warehouse` volume; a failed run keeps the previous data live.
-#   dashboard: Streamlit, reads /data/warehouse.duckdb from that volume (read-only)
-#   tunnel:    dedicated Cloudflare Tunnel -> http://dashboard:8501 (no inbound ports needed)
-# Cloudflare Access (login) protects the hostname; the app itself has no row-level security.
-# Deploy from the Mac with deploy/deploy.sh. deploy/.env holds HOST_UID/HOST_GID (written by it).
+#              into the `warehouse` volume; a failed run keeps the previous data live. Then it
+#              publishes the marts to analytics-postgres for Cube.
+#   dashboard: Streamlit, reads /data/warehouse.duckdb from that volume (read-only); its "Source
+#              database" page reads the source read-only with the refresher's login (source.env)
+#   analytics-postgres: published marts (db `warehouse`) + Metabase's settings (db `metabase_app`)
+#   cube:      semantic layer + row-level security (docker/cube_schema), Playground at agentic-cube
+#   metabase:  BI tool at agentic-metabase, reading through Cube's SQL API; metabase-setup creates
+#              the accounts, connections, permissions and starter dashboards (idempotent)
+#   tunnel:    dedicated Cloudflare Tunnel for the three hostnames (no inbound ports needed)
+# Cloudflare Access ("Owner only") protects all three hostnames.
+# Deploy from the Mac with deploy/deploy.sh. It writes deploy/.env = HOST_UID/HOST_GID + the
+# secrets in deploy/analytics.env (created once on the server, mode 600, never in git).
 # Refresh now:  docker compose exec refresher python scripts/refresh_warehouse.py --once
 # Data source: PostgreSQL (demo-postgres for now), mapped by scripts/postgres_mapping.sql. Inspect it read-only:
 #   docker compose exec refresher python scripts/extract_postgres.py --inspect
@@ -5107,6 +6669,10 @@ services:
       REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py   # maps via scripts/postgres_mapping.sql
       REFRESH_EVERY_MIN: "15"     # at :00, :15, :30 and :45 (Bangkok time)
       REFRESH_STALE_HOURS: "3"    # healthcheck turns unhealthy after 3 h without a success
+      # After each refresh: copy the marts to analytics-postgres for Cube (atomic schema swap)
+      REFRESH_PUBLISH_CMD: python scripts/publish_marts_to_postgres.py
+      PG_DSN: "host=analytics-postgres port=5432 dbname=warehouse user=marts_writer password=${MARTS_WRITER_PASSWORD:?run deploy/deploy.sh}"
+      PUBLISH_GRANT_TO: cube_reader
     volumes:
       - warehouse:/data
     read_only: true
@@ -5117,6 +6683,8 @@ services:
       - no-new-privileges:true
     depends_on:
       demo-postgres:
+        condition: service_healthy
+      analytics-postgres:
         condition: service_healthy
     restart: unless-stopped
 
@@ -5190,8 +6758,17 @@ services:
       dockerfile: Dockerfile.dashboard
       target: runtime
     image: agentic-dashboard:latest
+    env_file:
+      - path: source.env          # read-only source login for the "Source database" page
+        required: false
     environment:
       DASHBOARD_DUCKDB_PATH: /data/warehouse.duckdb
+      PGOPTIONS: "-c statement_timeout=15000 -c default_transaction_read_only=on"
+      CUBE_API_URL: http://cube:4000/cubejs-api/v1
+      CUBEJS_API_SECRET: ${CUBEJS_API_SECRET:?run deploy/deploy.sh}   # signs the RLS comparison queries
+      METABASE_URL: https://agentic-metabase.praponb.com
+      METABASE_INTERNAL_URL: http://metabase:3000   # health check only
+      CUBE_PLAYGROUND_URL: https://agentic-cube.praponb.com
     volumes:
       - warehouse:/data:ro
     ports:
@@ -5206,6 +6783,139 @@ services:
       refresher:
         condition: service_healthy
     restart: unless-stopped
+
+  analytics-postgres:
+    # Published marts (database `warehouse`, read by Cube) and Metabase's own settings
+    # (`metabase_app`). Roles: deploy/analytics-postgres/01_init.sh. No host port.
+    image: postgres:17.12-alpine
+    environment:
+      POSTGRES_PASSWORD: ${ANALYTICS_PG_PASSWORD:?run deploy/deploy.sh}
+      MARTS_WRITER_PASSWORD: ${MARTS_WRITER_PASSWORD:?run deploy/deploy.sh}
+      CUBE_READER_PASSWORD: ${CUBE_READER_PASSWORD:?run deploy/deploy.sh}
+      METABASE_DB_PASSWORD: ${METABASE_DB_PASSWORD:?run deploy/deploy.sh}
+    volumes:
+      - analytics-pgdata:/var/lib/postgresql/data
+      - ./analytics-postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # Healthy only once init has finished (metabase_app is created last).
+      test: ["CMD-SHELL", "psql -h 127.0.0.1 -U postgres -d postgres -tAc \"SELECT 1 FROM pg_database WHERE datname = 'metabase_app'\" | grep -q 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+      start_interval: 2s
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  cubestore:
+    image: cubejs/cubestore:v1.8.32
+    environment:
+      CUBESTORE_REMOTE_DIR: /cube/data
+    volumes:
+      - cube-store:/cube/data
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  cube:
+    # Semantic layer over the published marts, with row-level security (docker/cube_schema/cube.js).
+    # https://agentic-cube.praponb.com = Developer Playground (dev mode, behind Cloudflare Access).
+    # SQL API on cube:15432 inside this network only: Metabase connects as `admin` (all rows)
+    # and as `rep01` (Boonsom's rows only).
+    image: cubejs/cube:v1.8.32
+    environment:
+      CUBEJS_DEV_MODE: "true"
+      CUBEJS_DB_TYPE: postgres
+      CUBEJS_DB_HOST: analytics-postgres
+      CUBEJS_DB_PORT: "5432"
+      CUBEJS_DB_NAME: warehouse
+      CUBEJS_DB_USER: cube_reader
+      CUBEJS_DB_PASS: ${CUBE_READER_PASSWORD:?run deploy/deploy.sh}
+      CUBEJS_API_SECRET: ${CUBEJS_API_SECRET:?run deploy/deploy.sh}
+      CUBEJS_PG_SQL_PORT: "15432"
+      CUBE_SQL_USERS: '{"admin":{"password":"${CUBE_SQL_ADMIN_PASSWORD:?run deploy/deploy.sh}","securityContext":{"role":"admin"}},"rep01":{"password":"${CUBE_SQL_REP01_PASSWORD:?run deploy/deploy.sh}","securityContext":{"rep_id":"REP01"}}}'
+      CUBEJS_CUBESTORE_HOST: cubestore
+      CUBEJS_TELEMETRY: "false"
+      TZ: Asia/Bangkok
+    volumes:
+      - ../docker/cube_schema:/cube/conf:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/readyz').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
+    depends_on:
+      analytics-postgres:
+        condition: service_healthy
+      cubestore:
+        condition: service_started
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  metabase:
+    # BI tool at https://agentic-metabase.praponb.com (Cloudflare Access + Metabase's own login).
+    image: metabase/metabase:v0.65.6.3
+    environment:
+      MB_DB_TYPE: postgres
+      MB_DB_HOST: analytics-postgres
+      MB_DB_PORT: "5432"
+      MB_DB_DBNAME: metabase_app
+      MB_DB_USER: metabase
+      MB_DB_PASS: ${METABASE_DB_PASSWORD:?run deploy/deploy.sh}
+      MB_ENCRYPTION_SECRET_KEY: ${MB_ENCRYPTION_SECRET_KEY:?run deploy/deploy.sh}  # encrypts the saved Cube logins
+      MB_SITE_URL: https://agentic-metabase.praponb.com
+      MB_LOAD_SAMPLE_CONTENT: "false"
+      MB_ANON_TRACKING_ENABLED: "false"
+      MB_CHECK_FOR_UPDATES: "false"
+      MB_REPORT_TIMEZONE: Asia/Bangkok
+      JAVA_TIMEZONE: Asia/Bangkok
+      JAVA_OPTS: "-Xmx1g"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:3000/api/health | grep -q ok"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 300s
+      start_interval: 5s
+    depends_on:
+      analytics-postgres:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  metabase-setup:
+    # One-shot, idempotent: admin + Boonsom accounts, the two Cube connections, permissions,
+    # collections and starter dashboards (scripts/setup_metabase.py). Re-runs on every deploy.
+    image: agentic-dashboard-refresher:latest   # built by the refresher service (Python, stdlib only)
+    pull_policy: never
+    command: ["python", "scripts/setup_metabase.py"]
+    environment:
+      MB_URL: http://metabase:3000
+      MB_ADMIN_PASSWORD: ${MB_ADMIN_PASSWORD:?run deploy/deploy.sh}
+      MB_REP01_PASSWORD: ${MB_REP01_PASSWORD:?run deploy/deploy.sh}
+      CUBE_SQL_ADMIN_PASSWORD: ${CUBE_SQL_ADMIN_PASSWORD:?run deploy/deploy.sh}
+      CUBE_SQL_REP01_PASSWORD: ${CUBE_SQL_REP01_PASSWORD:?run deploy/deploy.sh}
+    healthcheck:
+      disable: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      metabase:
+        condition: service_healthy
+      cube:
+        condition: service_healthy
+      refresher:
+        condition: service_healthy
+    restart: "no"
 
   tunnel:
     image: cloudflare/cloudflared:2026.11.2
@@ -5223,8 +6933,10 @@ services:
     restart: unless-stopped
 
 volumes:
-  warehouse:   # warehouse.duckdb + refresh_status.json; survives redeploys
-  demo-pgdata: # demo source database
+  warehouse:         # warehouse.duckdb + refresh_status.json; survives redeploys
+  demo-pgdata:       # demo source database
+  analytics-pgdata:  # published marts + Metabase settings
+  cube-store:        # Cube Store cache
 ```
 
 **`deploy/cloudflared/config.yml`**
@@ -5233,7 +6945,7 @@ volumes:
 # Cloudflare Tunnel "agentic-dashboard" (runs in the `tunnel` service of deploy/docker-compose.yml).
 # The tunnel ID is not a secret. The credentials file <ID>.json is git-ignored and copied to
 # the server by deploy/deploy.sh with mode 600.
-# Cloudflare Access app "agentic-dashboard" (policy "Owner only") protects this hostname.
+# Cloudflare Access app "agentic-dashboard" (policy "Owner only") protects all three hostnames.
 tunnel: f0316847-fd31-462f-9306-4f0dfb354175
 credentials-file: /etc/cloudflared/f0316847-fd31-462f-9306-4f0dfb354175.json
 no-autoupdate: true
@@ -5241,6 +6953,10 @@ no-autoupdate: true
 ingress:
   - hostname: agentic-dashboard.praponb.com
     service: http://dashboard:8501
+  - hostname: agentic-metabase.praponb.com
+    service: http://metabase:3000
+  - hostname: agentic-cube.praponb.com
+    service: http://cube:4000
   - service: http_status:404
 ```
 
@@ -5255,8 +6971,9 @@ ingress:
 #
 # Copies the project (no local data, venv or secrets) to ~/agentic-dashboard on the server,
 # sends the tunnel credentials file with mode 600, then builds and starts the containers.
-# deploy/source.env (Postgres login for the refresher) and deploy/demo-postgres.env exist only on the
-# server and are never copied or deleted. If missing, they are created for the demo database.
+# deploy/source.env (Postgres login for the refresher), deploy/demo-postgres.env and
+# deploy/analytics.env (Metabase, Cube and analytics-postgres secrets) exist only on the server and
+# are never copied or deleted. Missing ones (or missing keys) are created with random values.
 # The image build runs `dbt build`, so a failing dbt test stops the deploy. The data lives in the
 # `warehouse` volume and survives deploys; the refresher container rebuilds it every 15 minutes.
 set -euo pipefail
@@ -5276,13 +6993,14 @@ rsync -az --delete \
   --exclude .venv/ --exclude '__pycache__/' --exclude .pytest_cache/ --exclude target/ \
   --exclude logs/ --exclude dbt_packages/ --exclude data_lake/ --exclude 'warehouse.duckdb*' \
   --exclude .env --exclude docker/.env --exclude .mcp.json --exclude .user.yml \
-  --exclude 'deploy/.env' --exclude 'deploy/source.env' --exclude 'deploy/demo-postgres.env' --exclude 'deploy/cloudflared/*.json' \
+  --exclude 'deploy/.env' --exclude 'deploy/source.env' --exclude 'deploy/demo-postgres.env' --exclude 'deploy/analytics.env' \
+  --exclude 'deploy/cloudflared/*.json' \
   "$PROJECT/" "$HOST:$REMOTE_DIR/"
 
 echo "==> Sending tunnel credentials (mode 600)"
 ssh "$HOST" "umask 077 && cat > $REMOTE_DIR/deploy/cloudflared/$TUNNEL_ID.json && chmod 600 $REMOTE_DIR/deploy/cloudflared/$TUNNEL_ID.json" < "$CREDS"
 
-echo "==> Demo database secrets (created once on the server, mode 600, never printed)"
+echo "==> Secrets (created once on the server, mode 600, never printed)"
 ssh "$HOST" "REMOTE_DIR=$REMOTE_DIR sh -s" <<'EOS'
 set -eu
 cd "$REMOTE_DIR/deploy"
@@ -5296,11 +7014,21 @@ if [ ! -f source.env ]; then  # never overwrites a source.env pointing at a real
   printf 'PGHOST=demo-postgres\nPGPORT=5432\nPGDATABASE=sales_demo\nPGUSER=dashboard_reader\nPGPASSWORD=%s\n' "$reader" > source.env
   echo "created deploy/source.env (demo database)"
 fi
+# Metabase / Cube / analytics-postgres: add any key that is missing, never change an existing one.
+touch analytics.env && chmod 600 analytics.env
+for key in ANALYTICS_PG_PASSWORD MARTS_WRITER_PASSWORD CUBE_READER_PASSWORD METABASE_DB_PASSWORD \
+           MB_ENCRYPTION_SECRET_KEY CUBEJS_API_SECRET CUBE_SQL_ADMIN_PASSWORD CUBE_SQL_REP01_PASSWORD \
+           MB_ADMIN_PASSWORD MB_REP01_PASSWORD; do
+  if ! grep -q "^$key=" analytics.env; then
+    printf '%s=%s\n' "$key" "$(openssl rand -hex 24)" >> analytics.env
+    echo "added $key to deploy/analytics.env"
+  fi
+done
 EOS
 
 echo "==> Building and starting containers (runs dbt build; first run takes a few minutes)"
 ssh "$HOST" "cd $REMOTE_DIR/deploy \
-  && printf 'HOST_UID=%s\nHOST_GID=%s\n' \"\$(id -u)\" \"\$(id -g)\" > .env \
+  && (umask 077 && { printf 'HOST_UID=%s\nHOST_GID=%s\n' \"\$(id -u)\" \"\$(id -g)\"; cat analytics.env; } > .env && chmod 600 .env) \
   && docker compose up -d --build --remove-orphans \
   && for i in \$(seq 1 60); do \
        [ \"\$(docker inspect -f '{{.State.Health.Status}}' agentic-dashboard-dashboard-1 2>/dev/null)\" = healthy ] && break; sleep 2; \
@@ -5314,6 +7042,8 @@ ssh "$HOST" "cd $REMOTE_DIR/deploy \
 - On the server: `docker compose ps` shows the refresher and the dashboard as `healthy`; `docker compose logs refresher` shows `refreshed /data/warehouse.duckdb`; `curl -s 127.0.0.1:8502/_stcore/health` prints `ok`; `docker compose logs tunnel` shows 4 *Registered tunnel connection* lines.
 - Without a login, `curl -sI https://<hostname>/_stcore/health` returns `302` to `<team>.cloudflareaccess.com`, never `ok`.
 - After logging in, the page shows the Section 10 step 8 figures and, under the title, *Data refreshed HH:MM Bangkok time (every 15 min).*
+- `docker compose logs refresher` shows `publish: ok … published 5 tables`; `docker compose logs metabase-setup` ends with `ok: … Boonsom sees only REP01 rows and only their own collection`.
+- The *Data flow & BI tools* page lists Refresh, Publish, Metabase and Cube as OK, and its row-level security panels show every rep as admin and only Boonsom as `rep01`.
 
 ---
 
@@ -5326,6 +7056,7 @@ ssh "$HOST" "cd $REMOTE_DIR/deploy \
 - **Relative lake paths:** staging views store `read_parquet('data_lake/…')`. Tools other than this server must open `warehouse.duckdb` with the project root as working directory (or use `materialized='table'` for those models).
 - **CSV encoding:** lake CSVs must be UTF-8. Convert legacy Thai encodings (TIS-620 / CP874) before landing files.
 - **DuckDB 1.x info pragmas:** read-only pragmas such as `PRAGMA version` or `PRAGMA table_info(...)` are accepted on DuckDB 1.x (the parser rewrites them to SELECT) and rejected on 2.x. State-changing pragmas are rejected on both.
+- **Metabase permissions (open-source edition):** it cannot hide a connection's data from a group, only stop the group from querying it and from opening collections. Boonsom's account is limited that way (no queries on the all-reps connection, only its own collection); the rows themselves are limited by Cube on the `rep01` connection. An admin who edits the group's permissions can widen them, so the Cube login is the boundary that matters.
 - **Cube SQL API coverage:** Cube's SQL layer does not support every SQL shape. Joining two hand-written subqueries (`… JOIN (SELECT … FROM SalesReps) r ON …`) fails with `Use __cubeJoinField to join Cubes`, and `WHERE x = 'a' OR 1=1` fails with a rewrite error, for admins too. Query across cubes by selecting members of joined cubes instead (`SELECT SalesReps.rep_name, MEASURE(Sales.total_revenue) FROM Sales CROSS JOIN SalesReps GROUP BY 1`).
 - **Unprotected cubes:** `Courses` is not filtered by RLS (the course list is not sensitive). Add a cube to `RLS_MEMBERS` in `cube.js` if it must be filtered.
 - **Direct Postgres access bypasses RLS:** Postgres is published on `127.0.0.1:5432` for the publish script. Anyone using that port reads all rows.

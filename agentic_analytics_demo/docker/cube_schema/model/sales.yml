@@ -17,12 +17,18 @@ cubes:
         sql: amount
         type: sum
         title: "Total Revenue (THB)"
-        description: "Order line revenue in Thai Baht (quantity x unit price; discounts are not modelled)"
+        description: "Order line revenue in Thai Baht (quantity x unit price; the hosted source folds discounts into the unit price)"
 
       - name: order_count
-        sql: order_id
+        sql: order_number
         type: count_distinct
         title: "Order Count"
+        description: "Distinct orders (one order can have several lines)"
+
+      - name: line_count
+        sql: order_id
+        type: count_distinct
+        title: "Order Lines"
 
       - name: total_quantity
         sql: quantity
@@ -36,10 +42,25 @@ cubes:
         primary_key: true
         public: true
 
+      - name: order_number
+        sql: order_number
+        type: string
+        title: "Order"
+
       - name: sale_date
         sql: sale_date
         type: time
         title: "Sale Date"
+
+      - name: fiscal_year
+        sql: "EXTRACT(YEAR FROM {CUBE}.sale_date) + CASE WHEN EXTRACT(MONTH FROM {CUBE}.sale_date) >= 10 THEN 1 ELSE 0 END"
+        type: number
+        title: "Fiscal Year"
+        description: "October-September, named by the year it ends in (FY2026 = Oct 2025 - Sep 2026)"
+
+      - name: course_id
+        sql: course_id
+        type: string
 
       - name: rep_id
         sql: rep_id

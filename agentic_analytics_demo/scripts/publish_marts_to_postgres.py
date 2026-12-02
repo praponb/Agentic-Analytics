@@ -1,7 +1,12 @@
 """Copy every table in the DuckDB `marts` schema into Postgres `warehouse.marts`.
 
-This is the data path for the optional enterprise stack: dbt builds the star schema in
-DuckDB, this script publishes it to Postgres, and Cube / Metabase read it from there.
+This is the data path for Cube and Metabase: dbt builds the star schema in DuckDB, this script
+publishes it to Postgres, and Cube / Metabase read it from there. Used by the local stack
+(docker/) and, after every refresh, by the hosted copy (REFRESH_PUBLISH_CMD in deploy/).
+
+The tables are built in the schema `marts_staging` and then swapped in with one transaction
+(drop `marts`, rename `marts_staging` to `marts`), so readers never see a half-published schema.
+PUBLISH_GRANT_TO (optional) names a role that gets read access to the new schema, e.g. Cube's.
 
 Usage (after `dbt build` and `docker compose up -d`):
     uv run python scripts/publish_marts_to_postgres.py            # publish
@@ -9,7 +14,8 @@ Usage (after `dbt build` and `docker compose up -d`):
 
 Connection: PG_DSN, or POSTGRES_USER / POSTGRES_PASSWORD (+ optional PGHOST, PGPORT,
 PGDATABASE). The values in docker/.env are read automatically if present.
-Needs network access once to install DuckDB's postgres extension.
+Needs network access once to install DuckDB's postgres extension (unless it is already in
+DUCKDB_EXTENSION_DIRECTORY, as in the hosted image).
 Close other writers of warehouse.duckdb first (it is attached read-only).
 """
 
@@ -74,7 +80,8 @@ def main() -> None:
     if not duckdb_path.exists():
         raise SystemExit(f"{duckdb_path} not found. Run dbt (or run_dbt_models) first.")
 
-    con = duckdb.connect(":memory:")
+    ext_dir = os.environ.get("DUCKDB_EXTENSION_DIRECTORY")  # hosted image: preinstalled, read-only fs
+    con = duckdb.connect(":memory:", config={"extension_directory": ext_dir} if ext_dir else {})
     try:
         con.execute(f"ATTACH {_sql_str(str(duckdb_path))} AS wh (READ_ONLY)")
         tables = [
@@ -91,8 +98,11 @@ def main() -> None:
             return
 
         _load_docker_env()
-        con.execute("INSTALL postgres")
-        con.execute("LOAD postgres")
+        try:
+            con.execute("LOAD postgres")
+        except duckdb.Error:
+            con.execute("INSTALL postgres")
+            con.execute("LOAD postgres")
         try:
             con.execute(f"ATTACH {_sql_str(_pg_dsn())} AS pg (TYPE postgres)")
         except duckdb.Error as exc:
@@ -102,12 +112,24 @@ def main() -> None:
                 "Is the stack running? docker compose -f docker/docker-compose.yml up -d"
             ) from None
         try:
-            con.execute("CREATE SCHEMA IF NOT EXISTS pg.marts")
+            counts = {}
+            con.execute("CALL postgres_execute('pg', 'DROP SCHEMA IF EXISTS marts_staging CASCADE')")
+            con.execute("CALL postgres_clear_cache()")
+            con.execute("CREATE SCHEMA pg.marts_staging")
             for table in tables:
-                con.execute(f"DROP TABLE IF EXISTS pg.marts.{_ident(table)}")
-                con.execute(f"CREATE TABLE pg.marts.{_ident(table)} AS SELECT * FROM wh.marts.{_ident(table)}")
-                count = con.execute(f"SELECT count(*) FROM pg.marts.{_ident(table)}").fetchone()[0]
+                con.execute(f"CREATE TABLE pg.marts_staging.{_ident(table)} AS SELECT * FROM wh.marts.{_ident(table)}")
+                counts[table] = con.execute(f"SELECT count(*) FROM pg.marts_staging.{_ident(table)}").fetchone()[0]
+            # One DO block = one statement = one transaction in Postgres: readers see the old marts
+            # or the new ones, never neither.
+            swap = "DROP SCHEMA IF EXISTS marts CASCADE; ALTER SCHEMA marts_staging RENAME TO marts;"
+            grant_to = os.environ.get("PUBLISH_GRANT_TO")
+            if grant_to:
+                role = _ident(grant_to)
+                swap += f" GRANT USAGE ON SCHEMA marts TO {role}; GRANT SELECT ON ALL TABLES IN SCHEMA marts TO {role};"
+            con.execute(f"CALL postgres_execute('pg', {_sql_str(f'DO $swap$ BEGIN {swap} END $swap$')})")
+            for table, count in counts.items():
                 print(f"  published marts.{table}: {count} rows")
+            print(f"published {len(counts)} tables to Postgres schema marts (fact_sales: {counts.get('fact_sales', 0)} rows)")
         except duckdb.Error as exc:
             raise SystemExit(f"Publishing failed: {_redact(str(exc))}") from None
     finally:

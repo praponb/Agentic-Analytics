@@ -49,7 +49,8 @@ RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin refresher \
  && chmod -R a+rX /opt/duckdb_extensions
 # ^ the root filesystem is read-only at run time, so the extract writes data_lake/ into /tmp,
 #   and DuckDB's postgres extension (scripts/extract_postgres.py) is installed here at build time
-COPY scripts/refresh_warehouse.py scripts/extract_postgres.py scripts/publish_marts_to_postgres.py scripts/postgres_mapping.sql scripts/
+COPY scripts/refresh_warehouse.py scripts/extract_postgres.py scripts/publish_marts_to_postgres.py scripts/setup_metabase.py \
+     scripts/postgres_mapping.sql scripts/
 ENV PATH=/opt/dbt-venv/bin:$PATH \
     HOME=/tmp \
     TZ=Asia/Bangkok \
@@ -70,10 +71,17 @@ FROM base AS deps
 RUN UV_PROJECT_ENVIRONMENT=/app/.venv uv sync --frozen --no-dev --only-group dashboard
 
 
+FROM deps AS pgext
+# DuckDB's postgres extension for the "Source database" page (read-only filesystem at run time).
+RUN /app/.venv/bin/python -c "import duckdb; duckdb.connect(config={'extension_directory': '/opt/duckdb_extensions'}).install_extension('postgres')" \
+ && chmod -R a+rX /opt/duckdb_extensions
+
+
 FROM python:3.12.13-slim AS runtime
 RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin dashboard
 WORKDIR /app
 COPY --from=deps /app/.venv /app/.venv
+COPY --from=pgext /opt/duckdb_extensions /opt/duckdb_extensions
 COPY --from=warehouse --chmod=444 /app/warehouse.duckdb /app/warehouse.duckdb
 COPY dashboard/ dashboard/
 COPY .streamlit/ .streamlit/
@@ -83,6 +91,7 @@ ENV PATH=/app/.venv/bin:$PATH \
     TZ=Asia/Bangkok \
     PYTHONDONTWRITEBYTECODE=1 \
     DASHBOARD_DUCKDB_PATH=/app/warehouse.duckdb \
+    DUCKDB_EXTENSION_DIRECTORY=/opt/duckdb_extensions \
     STREAMLIT_SERVER_ADDRESS=0.0.0.0 \
     STREAMLIT_SERVER_PORT=8501 \
     STREAMLIT_BROWSER_SERVER_ADDRESS=agentic-dashboard.praponb.com \

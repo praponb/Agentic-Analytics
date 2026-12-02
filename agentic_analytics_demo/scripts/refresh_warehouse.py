@@ -11,11 +11,17 @@ Each refresh builds into a staging file next to the live one, checks it, and the
 with an atomic rename. Readers never see a half-built file. If any step fails, the previous
 warehouse stays live, and refresh_status.json records the error.
 
+After a successful swap, REFRESH_PUBLISH_CMD (if set) copies the new marts on, e.g. to the
+Postgres that Cube and Metabase read. A failed publish is logged and recorded under "publish"
+in refresh_status.json, but does not fail the refresh: the dashboard's data is already fresh.
+
 Environment (all optional):
     REFRESH_DATA_DIR     where warehouse.duckdb and refresh_status.json live (default /data)
     REFRESH_EXTRACT_CMD  fills data_lake/ for dbt (default: the mock generator). Swap this for
                          the real source; it runs from the project root.
     REFRESH_DBT_CMD      default "dbt build --profiles-dir ."
+    REFRESH_PUBLISH_CMD  run after each successful swap, with DUCKDB_PATH = the live warehouse
+                         (hosted: python scripts/publish_marts_to_postgres.py). Default: none.
     REFRESH_SEED         a warehouse file to copy in when the data dir has none yet, so the
                          dashboard has data before the first refresh finishes
     REFRESH_EVERY_MIN    minutes between refreshes, aligned to the clock (default 60 = on the hour;
@@ -180,8 +186,26 @@ def refresh(directory: Path) -> dict:
             directory, last_attempt=_iso(started), last_success=_iso(_now()), ok=True, error=None,
             duration_s=duration, rows=rows, extract=shlex.join(_extract_cmd()),
         )
-    log(f"refreshed {directory / WAREHOUSE} in {duration}s: {rows}")
-    return status
+        log(f"refreshed {directory / WAREHOUSE} in {duration}s: {rows}")
+        publish(directory)  # still under the lock, so two publishes never overlap
+    return read_status(directory) if os.environ.get("REFRESH_PUBLISH_CMD") else status
+
+
+def publish(directory: Path) -> bool | None:
+    """Run REFRESH_PUBLISH_CMD on the live warehouse. None if not configured, else success."""
+    cmd = os.environ.get("REFRESH_PUBLISH_CMD")
+    if not cmd:
+        return None
+    started = _now()
+    env = os.environ | {"DUCKDB_PATH": str(directory / WAREHOUSE)}
+    try:
+        _run("publish", shlex.split(cmd), env)
+    except RefreshError as exc:
+        write_status(directory, publish={"ok": False, "at": _iso(started), "error": str(exc)[-2000:]})
+        log(f"publish FAILED (the dashboard's data is still fresh): {exc}")
+        return False
+    write_status(directory, publish={"ok": True, "at": _iso(started), "error": None})
+    return True
 
 
 def seconds_until_next(every_min: int, now: float | None = None) -> float:

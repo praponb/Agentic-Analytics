@@ -1,12 +1,19 @@
 name: agentic-dashboard
 
-# Sales dashboard at https://agentic-dashboard.praponb.com
+# Sales dashboard at https://agentic-dashboard.praponb.com, plus Metabase and Cube:
 #   refresher: rebuilds the warehouse every 15 min (extract -> dbt build -> validate -> atomic swap)
-#              into the `warehouse` volume; a failed run keeps the previous data live.
-#   dashboard: Streamlit, reads /data/warehouse.duckdb from that volume (read-only)
-#   tunnel:    dedicated Cloudflare Tunnel -> http://dashboard:8501 (no inbound ports needed)
-# Cloudflare Access (login) protects the hostname; the app itself has no row-level security.
-# Deploy from the Mac with deploy/deploy.sh. deploy/.env holds HOST_UID/HOST_GID (written by it).
+#              into the `warehouse` volume; a failed run keeps the previous data live. Then it
+#              publishes the marts to analytics-postgres for Cube.
+#   dashboard: Streamlit, reads /data/warehouse.duckdb from that volume (read-only); its "Source
+#              database" page reads the source read-only with the refresher's login (source.env)
+#   analytics-postgres: published marts (db `warehouse`) + Metabase's settings (db `metabase_app`)
+#   cube:      semantic layer + row-level security (docker/cube_schema), Playground at agentic-cube
+#   metabase:  BI tool at agentic-metabase, reading through Cube's SQL API; metabase-setup creates
+#              the accounts, connections, permissions and starter dashboards (idempotent)
+#   tunnel:    dedicated Cloudflare Tunnel for the three hostnames (no inbound ports needed)
+# Cloudflare Access ("Owner only") protects all three hostnames.
+# Deploy from the Mac with deploy/deploy.sh. It writes deploy/.env = HOST_UID/HOST_GID + the
+# secrets in deploy/analytics.env (created once on the server, mode 600, never in git).
 # Refresh now:  docker compose exec refresher python scripts/refresh_warehouse.py --once
 # Data source: PostgreSQL (demo-postgres for now), mapped by scripts/postgres_mapping.sql. Inspect it read-only:
 #   docker compose exec refresher python scripts/extract_postgres.py --inspect
@@ -25,6 +32,10 @@ services:
       REFRESH_EXTRACT_CMD: python scripts/extract_postgres.py   # maps via scripts/postgres_mapping.sql
       REFRESH_EVERY_MIN: "15"     # at :00, :15, :30 and :45 (Bangkok time)
       REFRESH_STALE_HOURS: "3"    # healthcheck turns unhealthy after 3 h without a success
+      # After each refresh: copy the marts to analytics-postgres for Cube (atomic schema swap)
+      REFRESH_PUBLISH_CMD: python scripts/publish_marts_to_postgres.py
+      PG_DSN: "host=analytics-postgres port=5432 dbname=warehouse user=marts_writer password=${MARTS_WRITER_PASSWORD:?run deploy/deploy.sh}"
+      PUBLISH_GRANT_TO: cube_reader
     volumes:
       - warehouse:/data
     read_only: true
@@ -35,6 +46,8 @@ services:
       - no-new-privileges:true
     depends_on:
       demo-postgres:
+        condition: service_healthy
+      analytics-postgres:
         condition: service_healthy
     restart: unless-stopped
 
@@ -108,8 +121,17 @@ services:
       dockerfile: Dockerfile.dashboard
       target: runtime
     image: agentic-dashboard:latest
+    env_file:
+      - path: source.env          # read-only source login for the "Source database" page
+        required: false
     environment:
       DASHBOARD_DUCKDB_PATH: /data/warehouse.duckdb
+      PGOPTIONS: "-c statement_timeout=15000 -c default_transaction_read_only=on"
+      CUBE_API_URL: http://cube:4000/cubejs-api/v1
+      CUBEJS_API_SECRET: ${CUBEJS_API_SECRET:?run deploy/deploy.sh}   # signs the RLS comparison queries
+      METABASE_URL: https://agentic-metabase.praponb.com
+      METABASE_INTERNAL_URL: http://metabase:3000   # health check only
+      CUBE_PLAYGROUND_URL: https://agentic-cube.praponb.com
     volumes:
       - warehouse:/data:ro
     ports:
@@ -124,6 +146,139 @@ services:
       refresher:
         condition: service_healthy
     restart: unless-stopped
+
+  analytics-postgres:
+    # Published marts (database `warehouse`, read by Cube) and Metabase's own settings
+    # (`metabase_app`). Roles: deploy/analytics-postgres/01_init.sh. No host port.
+    image: postgres:17.12-alpine
+    environment:
+      POSTGRES_PASSWORD: ${ANALYTICS_PG_PASSWORD:?run deploy/deploy.sh}
+      MARTS_WRITER_PASSWORD: ${MARTS_WRITER_PASSWORD:?run deploy/deploy.sh}
+      CUBE_READER_PASSWORD: ${CUBE_READER_PASSWORD:?run deploy/deploy.sh}
+      METABASE_DB_PASSWORD: ${METABASE_DB_PASSWORD:?run deploy/deploy.sh}
+    volumes:
+      - analytics-pgdata:/var/lib/postgresql/data
+      - ./analytics-postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # Healthy only once init has finished (metabase_app is created last).
+      test: ["CMD-SHELL", "psql -h 127.0.0.1 -U postgres -d postgres -tAc \"SELECT 1 FROM pg_database WHERE datname = 'metabase_app'\" | grep -q 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+      start_interval: 2s
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  cubestore:
+    image: cubejs/cubestore:v1.8.32
+    environment:
+      CUBESTORE_REMOTE_DIR: /cube/data
+    volumes:
+      - cube-store:/cube/data
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  cube:
+    # Semantic layer over the published marts, with row-level security (docker/cube_schema/cube.js).
+    # https://agentic-cube.praponb.com = Developer Playground (dev mode, behind Cloudflare Access).
+    # SQL API on cube:15432 inside this network only: Metabase connects as `admin` (all rows)
+    # and as `rep01` (Boonsom's rows only).
+    image: cubejs/cube:v1.8.32
+    environment:
+      CUBEJS_DEV_MODE: "true"
+      CUBEJS_DB_TYPE: postgres
+      CUBEJS_DB_HOST: analytics-postgres
+      CUBEJS_DB_PORT: "5432"
+      CUBEJS_DB_NAME: warehouse
+      CUBEJS_DB_USER: cube_reader
+      CUBEJS_DB_PASS: ${CUBE_READER_PASSWORD:?run deploy/deploy.sh}
+      CUBEJS_API_SECRET: ${CUBEJS_API_SECRET:?run deploy/deploy.sh}
+      CUBEJS_PG_SQL_PORT: "15432"
+      CUBE_SQL_USERS: '{"admin":{"password":"${CUBE_SQL_ADMIN_PASSWORD:?run deploy/deploy.sh}","securityContext":{"role":"admin"}},"rep01":{"password":"${CUBE_SQL_REP01_PASSWORD:?run deploy/deploy.sh}","securityContext":{"rep_id":"REP01"}}}'
+      CUBEJS_CUBESTORE_HOST: cubestore
+      CUBEJS_TELEMETRY: "false"
+      TZ: Asia/Bangkok
+    volumes:
+      - ../docker/cube_schema:/cube/conf:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/readyz').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
+    depends_on:
+      analytics-postgres:
+        condition: service_healthy
+      cubestore:
+        condition: service_started
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  metabase:
+    # BI tool at https://agentic-metabase.praponb.com (Cloudflare Access + Metabase's own login).
+    image: metabase/metabase:v0.65.6.3
+    environment:
+      MB_DB_TYPE: postgres
+      MB_DB_HOST: analytics-postgres
+      MB_DB_PORT: "5432"
+      MB_DB_DBNAME: metabase_app
+      MB_DB_USER: metabase
+      MB_DB_PASS: ${METABASE_DB_PASSWORD:?run deploy/deploy.sh}
+      MB_ENCRYPTION_SECRET_KEY: ${MB_ENCRYPTION_SECRET_KEY:?run deploy/deploy.sh}  # encrypts the saved Cube logins
+      MB_SITE_URL: https://agentic-metabase.praponb.com
+      MB_LOAD_SAMPLE_CONTENT: "false"
+      MB_ANON_TRACKING_ENABLED: "false"
+      MB_CHECK_FOR_UPDATES: "false"
+      MB_REPORT_TIMEZONE: Asia/Bangkok
+      JAVA_TIMEZONE: Asia/Bangkok
+      JAVA_OPTS: "-Xmx1g"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:3000/api/health | grep -q ok"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 300s
+      start_interval: 5s
+    depends_on:
+      analytics-postgres:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  metabase-setup:
+    # One-shot, idempotent: admin + Boonsom accounts, the two Cube connections, permissions,
+    # collections and starter dashboards (scripts/setup_metabase.py). Re-runs on every deploy.
+    image: agentic-dashboard-refresher:latest   # built by the refresher service (Python, stdlib only)
+    pull_policy: never
+    command: ["python", "scripts/setup_metabase.py"]
+    environment:
+      MB_URL: http://metabase:3000
+      MB_ADMIN_PASSWORD: ${MB_ADMIN_PASSWORD:?run deploy/deploy.sh}
+      MB_REP01_PASSWORD: ${MB_REP01_PASSWORD:?run deploy/deploy.sh}
+      CUBE_SQL_ADMIN_PASSWORD: ${CUBE_SQL_ADMIN_PASSWORD:?run deploy/deploy.sh}
+      CUBE_SQL_REP01_PASSWORD: ${CUBE_SQL_REP01_PASSWORD:?run deploy/deploy.sh}
+    healthcheck:
+      disable: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      metabase:
+        condition: service_healthy
+      cube:
+        condition: service_healthy
+      refresher:
+        condition: service_healthy
+    restart: "no"
 
   tunnel:
     image: cloudflare/cloudflared:2026.11.2
@@ -141,5 +296,7 @@ services:
     restart: unless-stopped
 
 volumes:
-  warehouse:   # warehouse.duckdb + refresh_status.json; survives redeploys
-  demo-pgdata: # demo source database
+  warehouse:         # warehouse.duckdb + refresh_status.json; survives redeploys
+  demo-pgdata:       # demo source database
+  analytics-pgdata:  # published marts + Metabase settings
+  cube-store:        # Cube Store cache
