@@ -16,6 +16,8 @@ An open-source blueprint for "chat with your data" and AI-assisted data modellin
 
 ## Project links
 
+The project has two public hostnames: `agentic-dashboard.praponb.com` (the dashboard and its `/source` and `/flow` pages) and `agentic-metabase.praponb.com`. `agentic-cube.praponb.com` was removed on 2026-12-03; Cube is internal only.
+
 The hosted sites sit behind Cloudflare Access (policy "Owner only"), which emails a one-time code. Passwords are never kept in this repo: the Metabase ones are in `~/agentic-dashboard/deploy/analytics.env` on the server.
 
 | What | Link |
