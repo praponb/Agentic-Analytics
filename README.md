@@ -14,6 +14,28 @@ An open-source blueprint for "chat with your data" and AI-assisted data modellin
 | `Agentic Analytics (dbt + DuckDB + FastMCP) Spec.docx` | The original v1.0 spec, kept for reference only. It has known blocking problems (see Section 0 of v1.1); do not implement from it. |
 | [`tools/spec/`](tools/spec/) | Generator for the v1.1 spec: `spec_template.md` (the prose) and `build_spec.py`, which embeds the project files. Edit the template or a project file, then run `python3 tools/spec/build_spec.py`; CI fails if the committed spec is out of date (`--check`). |
 
+## Project links
+
+The hosted sites sit behind Cloudflare Access (policy "Owner only"), which emails a one-time code. Passwords are never kept in this repo: the Metabase ones are in `~/agentic-dashboard/deploy/analytics.env` on the server.
+
+| What | Link |
+|---|---|
+| Sales dashboard | https://agentic-dashboard.praponb.com |
+| Dashboard: Source database page | https://agentic-dashboard.praponb.com/source |
+| Dashboard: Data flow & BI tools page | https://agentic-dashboard.praponb.com/flow |
+| Metabase (BI, reads through Cube) | https://agentic-metabase.praponb.com — admin login = `MB_ADMIN_EMAIL` in `analytics.env`; `boonsom@praponb.com` sees only REP01 rows |
+| Cube (semantic layer) | No public hostname: production mode, reachable only inside the Compose network (`cube:4000` REST, `cube:15432` SQL API) |
+| GitHub repository (private) | https://github.com/praponb/Agentic-Analytics |
+| CI runs | https://github.com/praponb/Agentic-Analytics/actions |
+| Cloudflare DNS (`praponb.com` zone) | https://dash.cloudflare.com/55b3a52db32f37d330d8430e04cfa258/praponb.com/dns/records |
+| Cloudflare Access applications (app `agentic-dashboard`) | https://one.dash.cloudflare.com/55b3a52db32f37d330d8430e04cfa258/access/apps |
+| Cloudflare Access login page | https://praponb.cloudflareaccess.com |
+| Server (SSH) | `ssh prapon@192.168.1.49`, Compose project in `~/agentic-dashboard` |
+| Dashboard health check, on the server | http://127.0.0.1:8502/_stcore/health |
+| Demo Postgres (no web UI) | `ssh -L 55432:127.0.0.1:55432 prapon@192.168.1.49`, then `localhost:55432`, database `sales_demo` |
+| Local dashboard (development) | http://localhost:8501 |
+| Local enterprise stack (development, `docker/docker-compose.yml`) | Metabase http://localhost:3000, Cube http://localhost:4000 (REST, and Playground in dev mode), Cube SQL API `localhost:15432` |
+
 ## Verification status
 
 | Part | Status |
