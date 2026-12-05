@@ -14,7 +14,7 @@
 > | Local core (dbt + DuckDB + MCP server, Sections 4–6) | **Tested.** `pytest` 47/47 on DuckDB 2.0.1, 1.4.4 and 1.3.2 with Python 3.12.13, and on Python 3.11.15 (dbt-core 1.12.7, dbt-duckdb 1.11.1, mcp 1.30.0), locally and in GitHub Actions; `dbt build` 66/66; MCP protocol tested over STDIO with a real client. |
 > | Execution checklist (Section 10) | **Tested** end to end in a fresh copy. |
 > | Enterprise Docker stack (Section 7) | **Tested live** on Docker 29.9.3 (Postgres 16.16, Cube v1.8.32 + Cube Store, Metabase v0.65.6.3), from empty volumes, with `CUBEJS_DEV_MODE` both `true` and `false`: marts published to Postgres; RLS checked over Cube REST (JWT) and the SQL API; Metabase connected to the SQL API with native SQL and GUI questions filtered per user. `scripts/check_enterprise_stack.py` reproduces these checks. |
-> | Sales dashboard + hosting (Section 11, optional add-on) | **Tested.** 8 `pytest` tests (Streamlit 1.67, AppTest); checked in Chrome in light and dark mode; image built with `dbt build` 66/66 (runtime image holds only Streamlit + DuckDB) and run on Ubuntu 26.04 (Docker 29) behind a Cloudflare Tunnel and Cloudflare Access; container image build and health check run in GitHub Actions. |
+> | Sales dashboard + hosting (Section 11, optional add-on) | **Tested.** 10 `pytest` tests in `test_dashboard.py` and 7 in `test_dashboard_pages.py` (Streamlit 1.67, AppTest); checked in Chrome in light and dark mode; image built with `dbt build` 66/66 (runtime image holds only Streamlit + DuckDB) and run on Ubuntu 26.04 (Docker 29) behind a Cloudflare Tunnel and Cloudflare Access; container image build and health check run in GitHub Actions. |
 
 ---
 
@@ -371,7 +371,7 @@ Run these steps in order from the project root.
 7. *(Optional)* **Enterprise stack:** follow Section 7 (needs Docker). Expected: `publish_marts_to_postgres.py` lists 5 tables and `check_enterprise_stack.py` prints `ALL CHECKS PASSED`.
 8. *(Optional)* **Sales dashboard:** after step 6, add the Section 11 files and the `dashboard` dependency group, then:
    ```bash
-   uv run --group dashboard pytest tests/test_dashboard.py -v      # expect 8 passed
+   uv run --group dashboard pytest tests/test_dashboard.py -v      # expect 10 passed (+7 in test_dashboard_pages.py)
    uv run --group dashboard streamlit run dashboard/app.py          # http://localhost:8501
    ```
    Expected for FY2026: revenue ฿768,400, 15 orders, 57 seats, target ฿820,000, 93.7% of target. To host it, follow Section 11.3.

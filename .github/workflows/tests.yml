@@ -115,6 +115,32 @@ jobs:
       - name: Run dashboard tests
         run: uv run --no-sync pytest tests/test_dashboard.py tests/test_dashboard_pages.py -v -p no:cacheprovider
 
+      - name: Run extract and refresh tests
+        run: uv run --no-sync pytest tests/test_extract_postgres.py tests/test_refresh_warehouse.py -v -p no:cacheprovider
+
+      - name: Validate deploy/docker-compose.yml
+        # The hosted stack needs these values; none is used for anything but interpolation.
+        # The two env_file entries are optional on a real deploy, but an empty file keeps older
+        # Compose versions (which ignore `required: false`) happy too.
+        run: |
+          cat > /tmp/deploy.ci.env <<'EOF'
+          HOST_UID=10001
+          HOST_GID=10001
+          ANALYTICS_PG_PASSWORD=ci
+          MARTS_WRITER_PASSWORD=ci
+          CUBE_READER_PASSWORD=ci
+          METABASE_DB_PASSWORD=ci
+          MB_ENCRYPTION_SECRET_KEY=ci
+          CUBEJS_API_SECRET=ci
+          CUBE_SQL_ADMIN_PASSWORD=ci
+          CUBE_SQL_REP01_PASSWORD=ci
+          MB_ADMIN_PASSWORD=ci
+          MB_REP01_PASSWORD=ci
+          MB_ADMIN_EMAIL=ci@example.com
+          EOF
+          touch deploy/source.env deploy/demo-postgres.env
+          docker compose --env-file /tmp/deploy.ci.env -f deploy/docker-compose.yml config --quiet
+
   dashboard-image:
     # The hosted dashboard image (agentic-dashboard.praponb.com). The build runs `dbt build`,
     # so this also fails on a broken model or dbt test. The tunnel is not started in CI.
