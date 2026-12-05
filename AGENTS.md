@@ -297,9 +297,11 @@ Open work: MCP SDK 2.x migration (`mcp.server.mcpserver.MCPServer`); Python 3.13
 
 ## Current state (2026-12-05)
 
-- Working tree clean on `b_pbv_main` @ `e291eaa`; `main` @ `411c877` (merge of PR #3) is ahead and
-  already contains it — `b_pbv_main` is fully merged (PRs #1–#3). Remote is
+- Working tree clean on `b_pbv_main` @ `9843c3f`; `main` @ `117abe7` (merge of PR #4) contains it.
+  PRs #1–#4 are merged; `b_pbv_main` is fully merged into `main`. Remote is
   `github.com/praponb/Agentic-Analytics` (private). No stashes.
+- CI on `main` (run `47515573027`) is **green: 8/8 jobs** — 4× `core`, `enterprise-static`,
+  `spec-sync`, `dashboard`, `dashboard-image`.
 - Spec `--check` passes; local `warehouse.duckdb` has the 5 marts tables and 24 `fact_sales` rows.
 - Verified locally 2026-12-05: `reference/` core suite **47 passed** (52.7 s); implemented copy
   dashboard + pages + extract + refresh **37 passed** (3.5 s, i.e. 18 + 19).
