@@ -11,7 +11,6 @@ An open-source blueprint for "chat with your data" and AI-assisted data modellin
 | [`Agentic Analytics Spec v1.1.md`](Agentic%20Analytics%20Spec%20v1.1.md) | **The spec to use.** Corrected and tested implementation spec. Hand this file to Claude Code. Section 0 lists every fix made to v1.0. |
 | [`reference/agentic_analytics_demo/`](reference/agentic_analytics_demo/) | A working copy of every file in the spec. The spec's code blocks are generated from these files, so the two always match. |
 | [`agentic_analytics_demo/`](agentic_analytics_demo/) | The project implemented from the spec (Section 10 checklist), including the dbt models the MCP tools generated, plus the sales dashboard and its hosting (see below; spec Section 11). |
-| `Agentic Analytics (dbt + DuckDB + FastMCP) Spec.docx` | The original v1.0 spec, kept for reference only. It has known blocking problems (see Section 0 of v1.1); do not implement from it. |
 | [`tools/spec/`](tools/spec/) | Generator for the v1.1 spec: `spec_template.md` (the prose) and `build_spec.py`, which embeds the project files. Edit the template or a project file, then run `python3 tools/spec/build_spec.py`; CI fails if the committed spec is out of date (`--check`). |
 
 ## Project links
